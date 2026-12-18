@@ -11,7 +11,7 @@ import { ItemStack } from "@minecraft/server";
 import { chunkFromAnchor, ItemStorage, regionId, shortDimension, type StoredRegion } from "@mc-toolchain/nbt-data-storage";
 import { FALLBACK_STORAGE_ANCHOR, storageAnchorFor } from "../domain/Compat";
 import type { EquipSlotName, StorageBinding } from "../domain/Record";
-import { EQUIP_SLOT_NAMES, INVENTORY_SIZE } from "../domain/Record";
+import { CURRENT_BINDING_VERSION, EQUIP_SLOT_NAMES, INVENTORY_SIZE } from "../domain/Record";
 import { planBindingCarry } from "../domain/StorageCarry";
 import { clock } from "./Clock";
 import type { RecordStore } from "./RecordStore";
@@ -138,7 +138,12 @@ export class ItemVault {
       (slotId) => source.read(slotId),
       (item) => item.typeId !== PLACEHOLDER_TYPE
     );
-    const targetBinding: StorageBinding = { regionId: target.regionId, inv: {}, equip: {} };
+    const targetBinding: StorageBinding = {
+      bindingVersion: CURRENT_BINDING_VERSION,
+      regionId: target.regionId,
+      inv: {},
+      equip: {},
+    };
     const written: number[] = [];
     try {
       for (const entry of plan.inv) {
@@ -451,7 +456,12 @@ export class ItemVault {
     }
     const region = this.ensureRegion();
     if (!region) return undefined;
-    const fresh: StorageBinding = { regionId: region.regionId, inv: {}, equip: {} };
+    const fresh: StorageBinding = {
+      bindingVersion: CURRENT_BINDING_VERSION,
+      regionId: region.regionId,
+      inv: {},
+      equip: {},
+    };
     this.bindings.set(botId, fresh);
     this.store.writeBinding(botId, fresh);
     return fresh;

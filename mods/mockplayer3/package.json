@@ -42,7 +42,8 @@
     "pack": "just-scripts pack",
     "generate:icon": "node ../../tools/icon-forge/bin/slice-all.js",
     "local-deploy": "just-scripts local-deploy",
-    "test": "tsc -p tests/tsconfig.json && node --test \".test-build/tests/**/*.test.js\""
+    "test": "tsc -p tests/tsconfig.json && node --test \".test-build/tests/**/*.test.js\"",
+    "test:game": "node scripts/game-test.mjs"
   },
   "packing": {
     "mode": "auto",

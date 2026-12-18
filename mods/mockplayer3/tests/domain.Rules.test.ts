@@ -36,6 +36,7 @@ import { SharedPool } from "../scripts/domain/Pool";
 import { defaultConfig } from "../scripts/domain/Config";
 import { auxChunkCovered, mergeConfig } from "../scripts/domain/Config";
 import type { BotRecord } from "../scripts/domain/Record";
+import { CURRENT_RECORD_VERSION } from "../scripts/domain/RecordVersion";
 import { UNLIMITED_QUOTA } from "../scripts/domain/Config";
 
 // ─── 名字（F-03 "(2)" 幽灵防护边界） ──
@@ -98,6 +99,7 @@ const rec = (ownerKey: string | null): BotRecord => ({ ...structuredClone(baseRe
 
 function baseRecordFixture(): BotRecord {
   return {
+    recordVersion: CURRENT_RECORD_VERSION,
     botId: 1,
     name: "sim-a",
     ownerKey: null,

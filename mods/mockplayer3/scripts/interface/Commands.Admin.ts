@@ -18,6 +18,7 @@ import { probeWorkChest, workChests } from "../engine/WorkChests";
 import { dimensionOf, readBlockIn } from "../engine/Atomic";
 import { FISH_DIAG_MAX_STANDS, FISH_SCAN_Y_RADIUS, WATER_BLOCK_IDS, fishFailureLabel } from "../domain/FishingSpot";
 import { modeSpec } from "../domain/Catalog";
+import { CURRENT_RECORD_VERSION } from "../domain/RecordVersion";
 import { dimensionFailureNotice } from "../domain/Compat";
 import { EQUIP_SLOT_NAMES, INVENTORY_SIZE } from "../domain/Record";
 import type { Vec3 } from "../domain/Coords";
@@ -526,7 +527,8 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
   },
   {
     name: "mp:migrate",
-    description: "迁移归档 mock-player 旧数据为 v2（记录/全局配置/旧物品键；名字索引幂等、可重跑；失败保留旧键）",
+    description:
+      "迁移旧包数据并重跑记录版本迁移（旧包记录/配置/旧物品键 + 本模组记录 v1→v2；均幂等可重跑，失败保留原键）",
     usage: "mp:migrate",
     permission: "admin",
     execute: (ctx) => {
@@ -535,35 +537,71 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         ctx.say(`${color.error}[迁移] ${rep.aborted}`);
         return;
       }
-      if (rep.found === 0 && !rep.configMigrated && rep.sweptItemKeys === 0 && rep.itemSlots.pending === 0) {
-        ctx.say(`${color.muted}[迁移] 未检出旧版数据（记录/配置/物品），无需迁移`);
+
+      // 记录版本迁移：读盘重跑一次。已迁移记录走「版本等于当前」的快路径，不产生新备份。
+      const boot = services.saveGate.loadAllForBoot();
+      // 只把本轮迁入的记录挂进内存；在线会话的记录以内存为准，避免用盘上快照覆盖脏状态
+      for (const m of boot.report.migrated) {
+        const record = boot.records.find((r) => r.botId === m.botId);
+        if (record) services.runtime.records.set(record.botId, record);
+      }
+
+      const legacyTouched =
+        rep.found > 0 || rep.configMigrated || rep.sweptItemKeys > 0 || rep.itemSlots.pending > 0;
+      const recordTouched =
+        boot.report.migrated.length > 0 ||
+        boot.report.failed.length > 0 ||
+        boot.report.tooNew.length > 0 ||
+        boot.report.backupFailed.length > 0;
+
+      if (!legacyTouched && !recordTouched) {
+        ctx.say(`${color.muted}[迁移] 无记录可迁：未检出旧包数据，记录已全部是当前结构 v${CURRENT_RECORD_VERSION}`);
         return;
       }
-      // 会话中途建档：迁出记录直接挂入内存（与重启对账路互不依赖）
-      for (const m of rep.migrated) services.runtime.records.set(m.botId, m.record);
-      if (rep.configMigrated) services.runtime.config = services.saveGate.loadConfig(); // 迁入配置即时生效
-      ctx.say(
-        `${color.accent}[迁移] 检出旧记录 ${rep.found}：${color.success}迁入 ${rep.migrated.length}` +
-          (rep.skipped.length > 0 ? `${color.muted} 跳过 ${rep.skipped.length}` : "") +
-          (rep.failures.length > 0 ? `${color.error} 失败 ${rep.failures.length}` : "") +
-          (rep.itemSlots.migrated > 0 || rep.itemSlots.dropped > 0 || rep.sweptItemKeys > 0
-            ? `${color.muted}｜旧物品迁入 ${rep.itemSlots.migrated} 格（坏数据弃 ${rep.itemSlots.dropped}、残留清扫 ${rep.sweptItemKeys}）`
-            : "") +
-          (rep.itemSlots.pending > 0
-            ? `${color.warn}｜旧物品 ${rep.itemSlots.pending} 格原样保留（当前版本读不到测试维度仓，升级后重启再迁）`
-            : "") +
-          (rep.configMigrated ? `${color.muted}｜全局配置已迁入 mp:config` : "")
-      );
-      for (const n of rep.configNotices) ctx.say(` ${color.warn}· 配置: ${n}`);
-      for (const m of rep.migrated) {
+
+      // ── 第一段：旧包键空间导入 ──
+      if (legacyTouched) {
+        // 会话中途建档：迁出记录直接挂入内存（与重启对账路互不依赖）
+        for (const m of rep.migrated) services.runtime.records.set(m.botId, m.record);
+        if (rep.configMigrated) services.runtime.config = services.saveGate.loadConfig(); // 迁入配置即时生效
         ctx.say(
-          ` ${color.success}✔ ${color.playerName}${m.name}${color.muted} → bot#${m.botId}` +
-            (m.record.declaredOnline ? "（声明在线，/mp:online 逐个上线）" : "")
+          `${color.accent}[迁移·旧包] 检出旧记录 ${rep.found}：${color.success}迁入 ${rep.migrated.length}` +
+            (rep.skipped.length > 0 ? `${color.muted} 跳过 ${rep.skipped.length}` : "") +
+            (rep.failures.length > 0 ? `${color.error} 失败 ${rep.failures.length}` : "") +
+            (rep.itemSlots.migrated > 0 || rep.itemSlots.dropped > 0 || rep.sweptItemKeys > 0
+              ? `${color.muted}｜旧物品迁入 ${rep.itemSlots.migrated} 格（坏数据弃 ${rep.itemSlots.dropped}、残留清扫 ${rep.sweptItemKeys}）`
+              : "") +
+            (rep.itemSlots.pending > 0
+              ? `${color.warn}｜旧物品 ${rep.itemSlots.pending} 格原样保留（当前版本读不到测试维度仓，升级后重启再迁）`
+              : "") +
+            (rep.configMigrated ? `${color.muted}｜全局配置已迁入 mp:config` : "")
         );
-        for (const n of m.notices) ctx.say(`    ${color.warn}· ${n}`);
+        for (const n of rep.configNotices) ctx.say(` ${color.warn}· 配置: ${n}`);
+        for (const m of rep.migrated) {
+          ctx.say(
+            ` ${color.success}✔ ${color.playerName}${m.name}${color.muted} → bot#${m.botId}` +
+              (m.record.declaredOnline ? "（声明在线，/mp:online 逐个上线）" : "")
+          );
+          for (const n of m.notices) ctx.say(`    ${color.warn}· ${n}`);
+        }
+        for (const s of rep.skipped) ctx.say(` ${color.muted}⏭ ${s}（v2 已存在，幂等跳过）`);
+        for (const f of rep.failures) ctx.say(` ${color.error}✘ ${f.legacyName}: ${f.error}（保留旧键）`);
+      } else {
+        ctx.say(`${color.muted}[迁移·旧包] 未检出旧包数据，跳过`);
       }
-      for (const s of rep.skipped) ctx.say(` ${color.muted}⏭ ${s}（v2 已存在，幂等跳过）`);
-      for (const f of rep.failures) ctx.say(` ${color.error}✘ ${f.legacyName}: ${f.error}（保留旧键）`);
+
+      // ── 第二段：记录结构版本迁移 ──
+      ctx.say(
+        `${color.accent}[迁移·记录] 当前结构 v${CURRENT_RECORD_VERSION}：${color.success}迁入 ${boot.report.migrated.length}` +
+          (boot.report.failed.length > 0 ? `${color.error} 失败 ${boot.report.failed.length}` : "") +
+          (boot.report.tooNew.length > 0 ? `${color.warn} 过新跳过 ${boot.report.tooNew.length}` : "") +
+          (boot.report.backupFailed.length > 0 ? `${color.warn} 备份失败 ${boot.report.backupFailed.length}` : "")
+      );
+      for (const m of boot.report.migrated) ctx.say(` ${color.success}✔ bot#${m.botId} v${m.from} → v${CURRENT_RECORD_VERSION}`);
+      for (const f of boot.report.failed) ctx.say(` ${color.error}✘ bot#${f.botId}: ${f.reason}（原文保留）`);
+      for (const n of boot.report.tooNew)
+        ctx.say(` ${color.muted}⏭ bot#${n.botId} v${n.version} 高于当前支持（原文保留，未改写）`);
+      for (const b of boot.report.backupFailed) ctx.say(` ${color.warn}· bot#${b.botId} 备份失败: ${b.reason}`);
     },
   },
 ];

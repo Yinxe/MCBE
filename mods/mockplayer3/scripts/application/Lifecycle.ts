@@ -11,6 +11,7 @@
 import { system } from "@minecraft/server";
 import type { BotRecord, BotSwitches, HomePoint, WorkMode } from "../domain/Record";
 import { createRecord } from "../domain/Record";
+import { CURRENT_RECORD_VERSION } from "../domain/RecordVersion";
 import type { Vec3 } from "../domain/Coords";
 import type { Viewer } from "../domain/Permissions";
 import { canCreate, canGoOnline, canManage, onlineQuotaFor } from "../domain/Permissions";
@@ -31,6 +32,7 @@ import { probeWorkChest, workChests } from "../engine/WorkChests";
 import type { EntityOps, ReclaimSelection } from "../engine/EntityOps";
 import type { ItemVault } from "../engine/ItemVault";
 import type { SaveGate } from "../engine/SaveGate";
+import type { RecordLoadReport } from "../engine/RecordStore";
 import type { Spawner } from "../engine/Spawner";
 import type { Session } from "../domain/Session";
 import type { ActionResult, ReclaimOutcome } from "./types";
@@ -112,7 +114,11 @@ export class Lifecycle {
     }
     return this.settled(
       this.mailbox.post(botId, "delete", async () => {
-        if (this.runtime.session(botId)) await this.doOffline(botId, "command", viewer.key);
+        // 下线失败就不要删：删记录留实体 = 幽灵假人，比"删不掉"更难收拾
+        if (this.runtime.session(botId)) {
+          const offline = await this.doOffline(botId, "command", viewer.key);
+          if (!offline.ok) return offline;
+        }
         return this.doDelete(viewer, botId);
       })
     );
@@ -638,9 +644,12 @@ export class Lifecycle {
    * reconcileStartup 归一——引擎假人不跨重启存活，落盘在线声明恒归一为离线。
    */
   startupReconcile(): void {
-    const records = this.saveGate.loadAll();
+    const boot = this.saveGate.loadAllForBoot();
+    const records = boot.records;
     this.runtime.setRecords(records);
     this.runtime.config = this.saveGate.loadConfig();
+
+    this.reportRecordMigration(boot.report);
 
     const index = this.saveGate.loadNameIndex();
     for (const [name, botId] of index) {
@@ -681,6 +690,29 @@ export class Lifecycle {
       system.runTimeout(() => this.autoOnlineAll(resumeIds), AUTO_ONLINE_DELAY_TICKS);
     }
   }
+
+  /**
+   * 输出读盘迁移报告：没有待处理记录时完全静默（不刷屏），有则分项统计。
+   *
+   * 失败记录不会进入注册表，玩家在列表里看不到它们——日志是唯一线索，因此必须带
+   * botId 与原因。
+   *
+   * @param report 读盘报告
+   */
+  private reportRecordMigration(report: RecordLoadReport): void {
+    const { migrated, failed, tooNew, backupFailed } = report;
+    if (migrated.length === 0 && failed.length === 0 && tooNew.length === 0 && backupFailed.length === 0) return;
+
+    console.warn(
+      `[mockplayer3] 记录迁移：迁入 ${migrated.length} / 失败 ${failed.length} / 过新跳过 ${tooNew.length} / 备份失败 ${backupFailed.length}`
+    );
+
+    for (const m of migrated) console.warn(`[mockplayer3] 记录迁移：bot#${m.botId} v${m.from} → v${CURRENT_RECORD_VERSION}`);
+    for (const f of failed) console.error(`[mockplayer3] 记录迁移失败 bot#${f.botId}：${f.reason}（原文保留）`);
+    for (const n of tooNew) console.warn(`[mockplayer3] 记录版本过新 bot#${n.botId}：v${n.version}（原文保留，未改写）`);
+    for (const b of backupFailed) console.warn(`[mockplayer3] 记录迁移备份失败 bot#${b.botId}：${b.reason}`);
+  }
+
   /**
    * 把「上次退出时还在线」的假人拉回线上（重启自动上线用；逐个独立，互不影响）。
    * @param resumeIds - 允许自动上线的假人 id 名单；玩家手动下线的假人不在名单里

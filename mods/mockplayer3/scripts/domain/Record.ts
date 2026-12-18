@@ -7,6 +7,7 @@ import type { Vec3 } from "./Coords";
 import type { AimResult } from "./FishingSpot";
 import type { HarvestKindId } from "./HarvestRules";
 import { normalizeBotName, validateBotName } from "./Identity";
+import { CURRENT_RECORD_VERSION, RECORD_VERSION_FIELD, validateByVersion } from "./RecordVersion";
 
 // ─── 工作模式与开关 ──
 
@@ -88,6 +89,14 @@ export interface InventoryRef {
  * 槽位一经绑定永不漂移（空槽写 structure_void 占位保持绑定）；无 key = 未绑定。
  */
 export interface StorageBinding {
+  /**
+   * 绑定表结构版本；旧表没有该字段，按 v1 兼容读取。
+   *
+   * 刻意与记录的 `recordVersion` 分开：绑定表由 ItemVault 写穿、记录经 SaveGate，
+   * 两条覆写路径节奏不同，共用一个版本号会把「升级记录结构」变成「同时改绑定表格式」
+   * 的隐式承诺。
+   */
+  bindingVersion?: number;
   /** 存储区域 ID（与 record.inventoryRef.regionId 一致，冗余存档防记录覆写期失联） */
   regionId: string;
   /** 背包格号 → slotId */
@@ -96,10 +105,15 @@ export interface StorageBinding {
   equip: Record<string, number>;
 }
 
+/** 当前绑定表结构版本（缺失该字段的旧表按 1 处理）。 */
+export const CURRENT_BINDING_VERSION = 1;
+
 /** 绑定表形状守卫（DP 读回 unknown 判定；损坏绑定进缓存会导致写读错槽） */
 export function isBindingShape(value: unknown): value is StorageBinding {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Partial<StorageBinding>;
+  // 版本字段宽容：旧表没有它，或写着当前版本都算合法；不参与记录迁移链
+  if (v.bindingVersion !== undefined && v.bindingVersion !== CURRENT_BINDING_VERSION) return false;
   if (typeof v.regionId !== "string" || v.regionId.length === 0) return false;
   return (
     isSlotMapShape(v.inv, (k) => Number(k) >= 0 && Number(k) < INVENTORY_SIZE) &&
@@ -131,8 +145,15 @@ export interface FixedFishingSpot {
   rate: number;
 }
 
-/** 假人持久档案（DP 键 mp:bot:<botId>，schema v2） */
+/**
+ * 假人持久档案（DP 键 mp:bot:<botId>）。
+ *
+ * 结构版本见 `recordVersion`（`RecordVersion.ts` 的 `CURRENT_RECORD_VERSION`）——
+ * 这是记录自己的版本，与模组包版本无关；旧记录缺该字段时按 v1 迁移。
+ */
 export interface BotRecord {
+  /** 记录结构版本（新增记录写当前版本；缺字段的历史记录按 v1 处理） */
+  recordVersion: number;
   /** 全局唯一、不复用的整数身份 */
   botId: number;
   /** 显示名（sim- 前缀），可改、不参与存储寻址 */
@@ -202,6 +223,7 @@ export interface NewRecordParams {
 export function createRecord(params: NewRecordParams): { record: BotRecord; nameError?: string } {
   const name = normalizeBotName(params.rawName);
   const record: BotRecord = {
+    [RECORD_VERSION_FIELD]: CURRENT_RECORD_VERSION,
     botId: params.botId,
     name,
     ownerKey: params.ownerKey,
@@ -234,27 +256,12 @@ export function createRecord(params: NewRecordParams): { record: BotRecord; name
 }
 
 /**
- * 记录不变量校验（写前轻校验，返回中文错误串）。
+ * 记录不变量校验：按**当前记录版本**的字段表精确执行（写前与读盘共用同一张表）。
+ *
+ * 校验失败返回中文错误串（多条用「；」连接），通过返回 undefined。
  * @param record - 待校验记录
  */
 export function validateRecord(record: BotRecord): string | undefined {
-  const nameError = validateBotName(record.name);
-  if (nameError) return nameError;
-  if (!Number.isInteger(record.botId) || record.botId < 1) return "botId 必须为正整数";
-  return undefined;
-}
-
-/** DP 读回 unknown 的合法记录结构守卫，防坏档入注册表 */
-export function isBotRecordShape(value: unknown): value is BotRecord {
-  if (typeof value !== "object" || value === null) return false;
-  const r = value as Partial<BotRecord>;
-  return (
-    typeof r.botId === "number" &&
-    typeof r.name === "string" &&
-    r.name.length > 0 &&
-    typeof r.dimensionId === "string" &&
-    Array.isArray(r.tags) &&
-    typeof r.home === "object" &&
-    r.home !== null
-  );
+  const checked = validateByVersion(record, CURRENT_RECORD_VERSION);
+  return checked.ok ? undefined : checked.errors.join("；");
 }

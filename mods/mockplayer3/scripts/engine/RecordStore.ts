@@ -1,17 +1,23 @@
-// ─── schema v2 存储：DP 寻址唯一实现 ────────────────────────────────
+// ─── 记录存储：DP 寻址唯一实现 ────────────────────────────────────
 // 键空间：mp:nextBotId / mp:bot:<id> / mp:name:<名> / mp:config / mp:store:bind:<id>
-//         / mp:legacy:pending:<旧名>（待迁物品标记，值=格数）。
+//         / mp:legacy:pending:<旧名>（待迁物品标记，值=格数）
+//         / mp:backup:<id>:v<来源版本>（迁移前原文备份，保留最近若干代）。
 // 键名一律含 botId 不含显示名（改名零迁移，"(2)" 幽灵无从污染键空间）。
 // writeRecord/writeConfig 唯一合法调用方=SaveGate（唯一写入口纪律）；
 // 绑定表与记录覆写解耦——绑定混进记录 JSON 会被整体覆写丢失。
+//
+// 读盘走「版本识别 → 备份 → 逐级迁移 → 按当前版本校验」：低版本记录迁移后标记待回写，
+// 由 SaveGate 在本轮启动内写回一次；迁移失败或过新版本一律**不改写原键**。
 
 import { world } from "@minecraft/server";
 import type { BotRecord, StorageBinding } from "../domain/Record";
-import { isBindingShape, isBotRecordShape } from "../domain/Record";
-import { normalizeStoredWorkMode } from "../domain/Catalog";
+import { CURRENT_BINDING_VERSION, isBindingShape } from "../domain/Record";
 import type { GlobalConfig } from "../domain/Config";
 import { defaultConfig, mergeConfig, storedWorkModePolicy, WORK_MODE_POLICY_V_ALL_ON } from "../domain/Config";
-import { readJson, removeKey, writeJson } from "./Dp";
+import { filterBackupKeys, recordBackupKey, selectBackupsToPrune } from "../domain/RecordBackup";
+import { migrateRecord } from "../domain/RecordMigrate";
+import { CURRENT_RECORD_VERSION, detectVersion, validateByVersion } from "../domain/RecordVersion";
+import { readJson, readRaw, removeKey, writeJson, writeRaw } from "./Dp";
 
 /** 身份计数器键 */
 export const NEXT_ID_KEY = "mp:nextBotId";
@@ -25,6 +31,51 @@ export const CONFIG_KEY = "mp:config";
 export const BIND_PREFIX = "mp:store:bind:";
 /** 旧物品待迁标记键前缀（值=待迁格数）：写不进仓的 v2 物品键，升级/就绪后再导入 */
 export const LEGACY_PENDING_PREFIX = "mp:legacy:pending:";
+
+/** 一条记录的迁移失败/备份失败明细（botId + 原因，供启动日志与命令输出）。 */
+export interface RecordIssue {
+  botId: number;
+  reason: string;
+}
+
+/** 读盘报告：启动日志与命令面板共用的分项统计。 */
+export interface RecordLoadReport {
+  /** 迁入（来源版本 → 当前版本） */
+  migrated: Array<{ botId: number; from: number }>;
+  /** 失败（原文保留，未加载） */
+  failed: RecordIssue[];
+  /** 版本高于当前支持（原文保留，未加载） */
+  tooNew: Array<{ botId: number; version: number }>;
+  /** 备份写入失败（不阻断迁移） */
+  backupFailed: RecordIssue[];
+}
+
+/** 读盘结果：记录、报告，以及需要回写当前结构的 botId。 */
+export interface RecordLoadResult {
+  records: BotRecord[];
+  report: RecordLoadReport;
+  needsWriteBack: number[];
+}
+
+/** 空报告（无迁移时也返回可渲染结构，调用方不必判空）。 */
+export function emptyRecordLoadReport(): RecordLoadReport {
+  return { migrated: [], failed: [], tooNew: [], backupFailed: [] };
+}
+
+/** 单条记录的读盘产物。 */
+interface LoadOutcome {
+  record?: BotRecord;
+  /** 键根本不存在（不是损坏，也不是旧版本） */
+  missing?: boolean;
+  /** 未加载的原因（失败或过新） */
+  reason?: string;
+  /** 过新版本号：给出时说明这条记录应被跳过且不改写 */
+  tooNewVersion?: number;
+  /** 迁入来源版本：给出时说明需要在启动内回写 */
+  migratedFrom?: number;
+  /** 备份失败原因（不阻断迁移） */
+  backupError?: string;
+}
 
 export class RecordStore {
   // ─── 身份 ──
@@ -40,35 +91,126 @@ export class RecordStore {
   // ─── 记录 ──
 
   /**
-   * 读盘边界卫生：类型并集拦不住落盘脏值，目录外 workMode 直进渲染链会抛穿面板——
-   * 目录为唯一真源，目录外一律回落 none 并报备；旧两级记录（harvest+harvestKind）
-   * 经 normalizeStoredWorkMode 折成 harvest_<kind> 并摘除旧键（幂等）。
-   * 新增字段（如 raidVictories）旧档缺失/脏值静默归零，不报备。
+   * 读一条记录并完成版本处理。
+   *
+   * 缺版本字段或版本低于当前：先备份原文，再逐级迁移，最后按当前版本校验；任一步失败都
+   * 只返回原因，**不动原键**。过新版本与非法版本号同样只返回原因。
+   *
+   * @param botId 假人身份
+   * @param key 记录键
    */
-  private sanitize(parsed: BotRecord, key: string): BotRecord {
-    const raw = parsed as unknown as { harvestKind?: unknown };
-    const mode = normalizeStoredWorkMode(parsed.workMode, raw.harvestKind);
-    if (mode !== parsed.workMode) {
-      console.warn(
-        `[mockplayer3] 记录 ${key} 工作模式 "${String(parsed.workMode)}" 已归一为 "${mode}"（旧模式退场/对象即模式）`
-      );
-      parsed.workMode = mode;
+  private loadKey(botId: number, key: string): LoadOutcome {
+    const raw = readRaw(key);
+    if (raw === undefined) return { missing: true };
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { reason: `记录解析失败：${message}` };
     }
-    if ("harvestKind" in parsed) delete raw.harvestKind;
-    if (!Number.isInteger(parsed.raidVictories) || parsed.raidVictories < 0) parsed.raidVictories = 0;
-    if (typeof parsed.workChestId !== "string" || parsed.workChestId.length === 0) parsed.workChestId = null;
-    return parsed;
+
+    const detected = detectVersion(parsed);
+    if (!detected.ok) {
+      if (detected.tooNew) return { reason: detected.reason, tooNewVersion: detected.version };
+      return { reason: detected.reason };
+    }
+
+    // 已是当前版本：按当前版本的字段表精确校验，不做任何就地修补
+    if (detected.version === CURRENT_RECORD_VERSION) {
+      const checked = validateByVersion(parsed, CURRENT_RECORD_VERSION);
+      if (!checked.ok) return { reason: `记录字段非法：${checked.errors.join("；")}` };
+      return { record: parsed as BotRecord };
+    }
+
+    // 低版本：备份原文 → 逐级迁移 → 按当前版本校验
+    const backupError = this.writeBackup(botId, detected.version, raw);
+
+    const migrated = migrateRecord(parsed);
+    if (!migrated.ok) {
+      return { reason: `迁移失败（原始记录已保留）：${migrated.reason}`, backupError };
+    }
+
+    const checked = validateByVersion(migrated.record, CURRENT_RECORD_VERSION);
+    if (!checked.ok) {
+      return {
+        reason: `迁移后校验失败（原始记录已保留）：${checked.errors.join("；")}`,
+        backupError,
+      };
+    }
+
+    return { record: migrated.record as unknown as BotRecord, migratedFrom: detected.version, backupError };
   }
 
-  /** 读单条记录（形状非法 = 损坏档，按缺失处理并告警） */
+  /**
+   * 读单条记录（只读路径：不做回写，迁移结果由调用方使用）。
+   *
+   * 失败时返回 undefined 并告警；原文保留在盘上，修好后可再次读取。
+   */
   loadRecord(botId: number): BotRecord | undefined {
-    const parsed = readJson<BotRecord>(`${BOT_PREFIX}${botId}`);
-    if (parsed === undefined) return undefined;
-    if (!isBotRecordShape(parsed)) {
-      console.error(`[mockplayer3] 记录 ${BOT_PREFIX}${botId} 形状非法已跳过`);
+    const key = `${BOT_PREFIX}${botId}`;
+    const outcome = this.loadKey(botId, key);
+    if (outcome.missing) return undefined;
+    if (!outcome.record) {
+      const suffix = outcome.tooNewVersion !== undefined ? `（版本 ${outcome.tooNewVersion} 过新）` : "";
+      console.error(`[mockplayer3] 记录 ${key} 未加载${suffix}：${outcome.reason ?? "未知原因"}`);
       return undefined;
     }
-    return this.sanitize(parsed, `${BOT_PREFIX}${botId}`);
+    return outcome.record;
+  }
+
+  /**
+   * 前缀枚举全部记录并完成版本处理（启动对账/迁移命令共用）。
+   *
+   * 与 `loadRecord` 的区别：返回分项报告与待回写清单，交给 SaveGate 回写。
+   */
+  loadAll(): RecordLoadResult {
+    const result: RecordLoadResult = {
+      records: [],
+      report: emptyRecordLoadReport(),
+      needsWriteBack: [],
+    };
+
+    for (const id of world.getDynamicPropertyIds()) {
+      if (!id.startsWith(BOT_PREFIX)) continue;
+
+      const botId = Number(id.slice(BOT_PREFIX.length));
+      if (!Number.isInteger(botId) || botId < 1) {
+        console.error(`[mockplayer3] 记录键 ${id} 的身份非法（应为正整数），已跳过`);
+        continue;
+      }
+
+      const outcome = this.loadKey(botId, id);
+
+      if (outcome.missing) continue;
+
+      if (outcome.tooNewVersion !== undefined) {
+        result.report.tooNew.push({ botId, version: outcome.tooNewVersion });
+        console.warn(`[mockplayer3] 记录 ${id} 版本高于当前支持，已跳过且不改写：${outcome.reason ?? ""}`);
+        continue;
+      }
+
+      if (!outcome.record) {
+        result.report.failed.push({ botId, reason: outcome.reason ?? "未知原因" });
+        console.error(`[mockplayer3] 记录 ${id} 未加载：${outcome.reason ?? "未知原因"}`);
+        continue;
+      }
+
+      if (outcome.backupError) {
+        result.report.backupFailed.push({ botId, reason: outcome.backupError });
+        console.warn(`[mockplayer3] 记录 ${id} 迁移备份失败（迁移照常进行）：${outcome.backupError}`);
+      }
+
+      if (outcome.migratedFrom !== undefined) {
+        result.report.migrated.push({ botId, from: outcome.migratedFrom });
+        result.needsWriteBack.push(botId);
+      }
+
+      result.records.push(outcome.record);
+    }
+
+    return result;
   }
 
   /**
@@ -79,28 +221,58 @@ export class RecordStore {
     writeJson(`${BOT_PREFIX}${record.botId}`, record);
   }
 
-  /** 删除记录键（删除流程由管线保证三键齐删） */
+  /** 删除记录键与它的全部迁移备份（删除流程由管线保证成套清理） */
   deleteRecord(botId: number): void {
     removeKey(`${BOT_PREFIX}${botId}`);
+    this.deleteBackups(botId);
   }
 
-  /** 前缀枚举全部合法记录（F-28；损坏条目告警跳过） */
-  loadAll(): BotRecord[] {
-    const out: BotRecord[] = [];
-    for (const id of world.getDynamicPropertyIds()) {
-      if (!id.startsWith(BOT_PREFIX)) continue;
-      const parsed = readJson<BotRecord>(id);
-      if (parsed === undefined) {
-        console.error(`[mockplayer3] 记录 ${id} 损坏已跳过`);
-        continue;
-      }
-      if (!isBotRecordShape(parsed)) {
-        console.error(`[mockplayer3] 记录 ${id} 结构非法已跳过`);
-        continue;
-      }
-      out.push(this.sanitize(parsed, id));
+  // ─── 迁移备份 ──
+
+  /** 某假人的全部备份键（按前缀枚举） */
+  backupKeys(botId: number): string[] {
+    return filterBackupKeys(world.getDynamicPropertyIds(), botId);
+  }
+
+  /**
+   * 把迁移前的原文写进备份键。
+   *
+   * 备份是保险而非前置条件：失败只返回原因，不阻断迁移。
+   *
+   * @param botId 假人身份
+   * @param fromVersion 迁移来源版本
+   * @param raw 原文
+   * @returns 失败原因；成功时返回 undefined
+   */
+  private writeBackup(botId: number, fromVersion: number, raw: string): string | undefined {
+    const key = recordBackupKey(botId, fromVersion);
+    try {
+      writeRaw(key, raw);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return `写入备份 ${key} 失败：${message}`;
     }
-    return out;
+
+    // 清理失败不影响迁移结果——备份多留几份不算错
+    try {
+      this.pruneBackups(botId);
+    } catch {
+      // 下次迁移再试
+    }
+
+    return undefined;
+  }
+
+  /** 备份键数量收敛到上限（保留来源版本号最大的若干代） */
+  private pruneBackups(botId: number): void {
+    for (const key of selectBackupsToPrune(world.getDynamicPropertyIds(), botId)) {
+      removeKey(key);
+    }
+  }
+
+  /** 删除某假人的全部备份键 */
+  deleteBackups(botId: number): void {
+    for (const key of this.backupKeys(botId)) removeKey(key);
   }
 
   // ─── 名字票据（mp:name:<名> → botId；创建期占位即仲裁票据） ──
@@ -165,6 +337,8 @@ export class RecordStore {
       console.error(`[mockplayer3] 绑定表 ${BIND_PREFIX}${botId} 损坏已跳过`);
       return undefined;
     }
+    // 旧表没有版本戳：读时补上，下一次写穿自然落成当前版本（不额外写盘）
+    if (parsed.bindingVersion === undefined) parsed.bindingVersion = CURRENT_BINDING_VERSION;
     return parsed;
   }
 

@@ -29,7 +29,8 @@ import type {
   StorageBinding,
   WorkMode,
 } from "./Record";
-import { EQUIP_SLOT_NAMES, INVENTORY_SIZE, isBindingShape } from "./Record";
+import { CURRENT_BINDING_VERSION, EQUIP_SLOT_NAMES, INVENTORY_SIZE, isBindingShape } from "./Record";
+import { CURRENT_RECORD_VERSION } from "./RecordVersion";
 
 // ─── 旧键空间 ──
 
@@ -336,6 +337,7 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
   let regionId = ctx.defaultRegionId;
   if (isLegacyBindingShape(ctx.legacyBinding)) {
     binding = {
+      bindingVersion: CURRENT_BINDING_VERSION,
       regionId: ctx.legacyBinding.regionId,
       inv: { ...ctx.legacyBinding.inv },
       equip: { ...ctx.legacyBinding.equip },
@@ -350,6 +352,7 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
   if (ownerKey === null) notices.push("无主人，迁移后仅管理员可管理（首次操作可认领，FR-A1）");
 
   const record: BotRecord = {
+    recordVersion: CURRENT_RECORD_VERSION,
     botId: ctx.botId,
     name,
     ownerKey,

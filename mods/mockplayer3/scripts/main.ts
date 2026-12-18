@@ -17,11 +17,16 @@ import { initTestField, registerTestDimension } from "./engine/Rig";
 import { projectileTracker } from "./engine/ProjectileTracker";
 import { tickingAreas } from "./engine/TickingAreas";
 import { toolGuard } from "./engine/ToolGuard";
+import { installTestingEntry } from "./testing/entry";
 
 system.beforeEvents.startup.subscribe((event) => {
   registerTestDimension(event);
   registerCommands(event.customCommandRegistry, ALL_COMMANDS);
 });
+
+// 实机测试入口：脚本事件订阅在模块求值时建立，`/reload` 后即可用。
+// 只认显式 `/scriptevent mp:recordtest ...`，不改变任何默认行为。
+installTestingEntry();
 
 /** 装配只跑一次（worldLoad 与兜底双路径，不赌幂等） */
 let booted = false;

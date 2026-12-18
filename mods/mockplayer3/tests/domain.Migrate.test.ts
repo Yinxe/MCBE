@@ -94,7 +94,13 @@ test("全量旧档：规范化/映射/丢弃逐项命中", () => {
   assert.equal(r.switches.sneaking, true);
   assert.deepEqual(r.tags, []);
   // 物品仓：绑定表零复制采纳为独立产物；记录只留 regionId 指针
-  assert.deepEqual(out.binding, { regionId: "mockplayer:test:1:1", inv: { "0": 7, "13": 8 }, equip: { head: 9 } });
+  assert.deepEqual(out.binding, {
+    // 采纳旧绑定时补上绑定表版本戳：旧表缺该字段按 v1 读，写回时盖章，与记录版本解耦
+    bindingVersion: 1,
+    regionId: "mockplayer:test:1:1",
+    inv: { "0": 7, "13": 8 },
+    equip: { head: 9 },
+  });
   assert.deepEqual(r.inventoryRef, { regionId: "mockplayer:test:1:1" });
   assert.deepEqual(r.experience, { level: 5, progress: 10, totalXp: 105 });
   assert.deepEqual(r.effects, [{ id: "minecraft:speed", durationTicks: 100, amplifier: 1 }], "到期效果不回放");

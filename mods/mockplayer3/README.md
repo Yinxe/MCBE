@@ -88,19 +88,41 @@ Minecraft Bedrock 模拟玩家（假人）Addon：创建、上下线、工作模
 | 检查与运维 | `/mp:listbots` `/mp:data` `/mp:cmdlist` `/mp:test` `/mp:chunkarea` `/mp:breakblock` `/mp:fixrule` `/mp:notify` |
 | 面板与管理 | `/mp:menu` `/mp:admin` |
 
+## 数据版本与迁移
+
+存档里的每条假人记录都带结构版本号 `recordVersion`，与模组包版本无关：
+
+| 版本 | 结构 | 说明 |
+| --- | --- | --- |
+| v1 | 无版本字段 | 引入版本号之前的历史记录；读盘时按 v1 识别 |
+| v2 | 带 `recordVersion: 2` | 当前结构；旧两级模式 `harvestKind` 已折进 `workMode` |
+
+读盘流程（`scripts/engine/RecordStore.ts`）：
+
+1. 版本识别（`domain/RecordVersion.ts`）——缺字段即 v1，非正整数判非法，高于当前判「过新」；
+2. 低版本先备份原文到 `mp:backup:<botId>:v<来源版本>`（保留最近 2 代），再逐级迁移
+   （`domain/RecordMigrate.ts`），迁移后按当前版本精确校验；
+3. 迁移成功的记录在本次启动内经 `SaveGate` 回写一次，之后不再重迁移。
+
+失败与过新都是「不改写原键、只跳过本次加载」：原文留在 `mp:bot:<id>` 里，日志给出 botId
+与原因，可用 `/mp:migrate` 重跑（幂等）。删除假人时连同其备份键一并清理。
+
+绑定表（`mp:store:bind:<id>`）自带 `bindingVersion`（缺失按 v1），全局配置沿用
+`workModePolicyVersion` 版本闸——两者都不参与记录的迁移链。
+
 ## 目录结构
 
 本模组**保留上游的四层目录**，与本仓库其他模组的 `core` / `mc` 两层不同（迁移目标是行为等价，不是形状统一）：
 
 ```
 scripts/
-  domain/       45 个文件  零 @minecraft 依赖的纯逻辑（模型、目录、规则、路由策略）
+  domain/       48 个文件  零 @minecraft 依赖的纯逻辑（模型、目录、规则、路由策略）
   application/  21 个文件  用例编排（生命周期、模式切换、配额）
   engine/       45 个文件  适配层（方块/容器/实体 IO、寻路、常加载、物品仓）
   interface/    32 个文件  命令目录、面板、事件订阅、通知
   Composition.ts           组合根（装配 domain/engine/application）
   main.ts                  入口（startup 注册命令、订阅事件）
-tests/          28 个文件  离线单测（domain + 部分 engine 适配层）
+tests/          34 个文件  离线单测（domain + 部分 engine 适配层）
 docs/features/  13 篇     功能文档
 behavior_packs/mockplayer3/
 resource_packs/mockplayer3/
@@ -112,7 +134,7 @@ resource_packs/mockplayer3/
 # 类型检查（不产生持久化副作用）
 npx tsc -p tsconfig.json --noEmit
 
-# 离线单测（340 条用例）
+# 离线单测（399 条用例）
 npm test
 
 # 打包（产物进仓库根 release/）
@@ -121,6 +143,57 @@ npm run local-deploy      # watch 模式增量部署
 ```
 
 离线测试不代表实机验收；世界行为以游戏内冒烟为准。
+
+## 实机测试（devtool 热加载）
+
+离线单测只覆盖纯逻辑；记录迁移读写真实动态属性，走一条游戏内闭环：
+
+```bash
+npm run test:game -- --check                    # 环境探测：服务在跑、目录在、日志在
+npm run test:game                               # 构建 → 同步 → /reload → 跑全部用例 → 读实时日志
+npm run test:game -- --case migrate:v1-upgrade  # 只跑一条
+npm run test:game -- --case list                # 列出用例
+npm run test:game -- --no-build                 # 复用上次构建（只改了 JS 时更快）
+npm run test:game -- --sync-only                # 只构建并同步到开发包目录（游戏没开也能用）
+```
+
+前置（一次性）：
+
+- 手机游戏运行并进入存档，LeviLauncher 的 `bedrock-devtool` 原生模组已启用
+  （`curl -s 127.0.0.1:19133/health` 的 `playerReady` 为 `true`）
+- 世界的行为包页面勾选过开发包 `mockplayer3`（首次同步后进世界勾一次）
+
+脚本做的事：`npm run build` → 把 `behavior_packs/mockplayer3` 与 `dist/scripts/main.js`
+同步到 `development_behavior_packs/mockplayer3`（资源包同理）→ 游戏内 `/reload` →
+`/scriptevent mp:recordtest <用例>` → 从 `logs/RealtimeGameLog-*.txt` 抓 `MP3_TEST|` 行。
+
+游戏内也可以手打：
+
+```
+/scriptevent mp:recordtest list
+/scriptevent mp:recordtest all
+/scriptevent mp:recordtest migrate:v1-upgrade
+```
+
+结果行形如（`err=` 只在失败时出现）：
+
+```
+MP3_TEST|run=20261218-203512|case=migrate:v1-upgrade|ok=1|asserts=10|ms=4
+MP3_TEST|run=20261218-203512|summary|total=7|pass=7|fail=0|ms=31
+```
+
+| 用例 | 验证什么 |
+| --- | --- |
+| `migrate:v1-upgrade` | v1 → v2：备份原文逐字一致、旧修补（harvestKind/胜场/工作箱/开关）转正、经 SaveGate 回写 |
+| `migrate:idempotent` | 二次启动加载不再迁移、不新增备份 |
+| `migrate:too-new` | 过新版本跳过，原键一字不改 |
+| `migrate:corrupt-kept` | 迁移后校验失败 → 跳过加载，原文保留 |
+| `migrate:bad-json` | 不可解析的记录跳过，原文保留 |
+| `migrate:delete-cleans` | 删除假人连带清理迁移备份 |
+| `migrate:current-no-backup` | 当前结构记录不迁移、不备份 |
+
+测试记录占用保留 id 段 `9_000_000+`，开跑前先确认该键不存在（避免覆盖真实假人），
+每条用例结束都删掉自己的记录键与备份。整套用例**不碰测试维度**。
 
 ## 依赖
 

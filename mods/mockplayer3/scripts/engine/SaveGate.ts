@@ -12,6 +12,7 @@ import { permitCheckpoint, permitIncremental, shouldFlush, touchesItems } from "
 import type { GlobalConfig } from "../domain/Config";
 import { clock } from "./Clock";
 import type { RecordStore } from "./RecordStore";
+import type { RecordLoadReport } from "./RecordStore";
 
 /** 拒写计数（按守卫原因分类；巡检/冒烟断言用） */
 export interface BlockedStats {
@@ -158,8 +159,43 @@ export class SaveGate {
     return this.store.loadRecord(botId);
   }
 
-  loadAll(): BotRecord[] {
-    return this.store.loadAll();
+  /**
+   * 启动读盘：读全部记录，把本轮完成版本迁移的记录**经本门面**回写一次。
+   *
+   * 为什么回写放在这里：`SaveGate` 是唯一记录写入口，读盘代码越级写键会绕过代次守卫与
+   * 写前校验。回写失败（校验不过/写键抛错）的记录从结果中剔除并计入失败，绝不带着
+   * 未落盘的结构进运行时。
+   *
+   * @returns 记录与迁移报告
+   */
+  loadAllForBoot(): { records: BotRecord[]; report: RecordLoadReport } {
+    const loaded = this.store.loadAll();
+    const records: BotRecord[] = [];
+    const writeBack = new Set(loaded.needsWriteBack);
+
+    for (const record of loaded.records) {
+      if (!writeBack.has(record.botId)) {
+        records.push(record);
+        continue;
+      }
+      // 迁移回写不算「记录被改动」，不刷新 updatedAt；写键抛错（超限/引擎异常）与
+      // 校验不过同等对待：本轮不加载，原文仍在盘上
+      let written = false;
+      let reason = "迁移后回写失败";
+      try {
+        written = this.writeRecord(record, false);
+      } catch (error) {
+        reason = `迁移后回写失败：${error instanceof Error ? error.message : String(error)}`;
+      }
+      if (written) {
+        records.push(record);
+      } else {
+        loaded.report.failed.push({ botId: record.botId, reason });
+        console.error(`[mockplayer3] ${reason}，本轮不加载 bot=${record.botId}`);
+      }
+    }
+
+    return { records, report: loaded.report };
   }
 
   loadConfig(): GlobalConfig {
@@ -168,14 +204,18 @@ export class SaveGate {
 
   // ─── 私有 ──
 
-  /** 落库前统一动作：不变量校验 + updatedAt 盖章；校验失败拒写告警 */
-  private writeRecord(record: BotRecord): boolean {
+  /**
+   * 落库前统一动作：不变量校验 + updatedAt 盖章；校验失败拒写告警。
+   * @param record 待写记录
+   * @param stamp 是否刷新 updatedAt（迁移回写不刷新）
+   */
+  private writeRecord(record: BotRecord, stamp = true): boolean {
     const error = validateRecord(record);
     if (error) {
       console.error(`[mockplayer3] 保存被拒 bot=${record.botId}: ${error}`);
       return false;
     }
-    record.updatedAt = Date.now();
+    if (stamp) record.updatedAt = Date.now();
     // DP 超限抛编程错误不拦截（F-24：说明负载放错通道，必须炸给开发者）
     this.store.writeRecord(record);
     return true;

@@ -11,7 +11,8 @@ import {
   shouldFlush,
   FLUSH_DEBOUNCE_TICKS,
 } from "../scripts/domain/SavePolicy";
-import { createRecord, validateRecord, isBotRecordShape } from "../scripts/domain/Record";
+import { CURRENT_BINDING_VERSION, createRecord, isBindingShape, validateRecord } from "../scripts/domain/Record";
+import { CURRENT_RECORD_VERSION, validateByVersion } from "../scripts/domain/RecordVersion";
 import type { BotRecord } from "../scripts/domain/Record";
 import type { WorkMode } from "../scripts/domain/Record";
 import { defaultEnabledModes } from "../scripts/domain/Catalog";
@@ -83,6 +84,7 @@ function newRecord(): BotRecord {
 
 test("createRecord：旧 $ 前缀规范化、重生点随家点克隆、声明位默认", () => {
   const r = newRecord();
+  assert.equal(r.recordVersion, CURRENT_RECORD_VERSION, "新建记录写入当前结构版本");
   assert.equal(r.name, "sim-矿工");
   assert.ok(r.respawnPoint);
   assert.deepEqual(r.respawnPoint!.position, r.home.position);
@@ -100,11 +102,21 @@ test("validateRecord：不变量边界（botId 正整数、动作节拍不入记
   assert.match(validateRecord(r)!, /botId/);
 });
 
-test("isBotRecordShape：坏 JSON/绑定表解析成功也拒入注册表（归档实测）", () => {
-  assert.equal(isBotRecordShape(newRecord()), true);
-  assert.equal(isBotRecordShape({ name: "sim-x" }), false, "缺 botId/tags/home 拒绝");
-  assert.equal(isBotRecordShape(JSON.parse(JSON.stringify({ regionId: "r", inv: {}, equip: {} }))), false);
-  assert.equal(isBotRecordShape(null), false);
+test("isBindingShape：旧绑定表缺版本戳按 v1 兼容，带当前版本戳同样通过", () => {
+  const legacy = { regionId: "r", inv: { "0": 7 }, equip: { head: 9 } };
+  assert.equal(isBindingShape(legacy), true, "旧表无 bindingVersion");
+  assert.equal(isBindingShape({ ...legacy, bindingVersion: CURRENT_BINDING_VERSION }), true, "带当前版本戳");
+  assert.equal(isBindingShape({ ...legacy, bindingVersion: CURRENT_BINDING_VERSION + 1 }), false, "未知版本拒读");
+  assert.equal(isBindingShape({ regionId: "", inv: {}, equip: {} }), false, "区域空串仍拒");
+});
+
+test("validateByVersion：坏档在任何版本都拒入注册表（结构守卫并入版本表）", () => {
+  assert.equal(validateByVersion(newRecord(), CURRENT_RECORD_VERSION).ok, true);
+  const bad = validateByVersion({ name: "sim-x" }, CURRENT_RECORD_VERSION);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.errors.some((error) => error.includes("botId")), "缺 botId 报错");
+  assert.equal(validateByVersion(JSON.parse(JSON.stringify({ regionId: "r", inv: {}, equip: {} })), 2).ok, false);
+  assert.equal(validateByVersion(null, 2).ok, false);
 });
 
 // ─── 配置（损坏回退） ──
