@@ -24,3 +24,7 @@ Thumbs.db
 .idea/
 .openidea/
 .vscode/
+
+# llms 原始资料缓存
+docs/llms.txt
+docs/llms-full.txt
