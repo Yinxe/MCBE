@@ -1,13 +1,20 @@
 // ─── BotRecord：假人档案（domain 纯逻辑） ────────────────
 // 记录跨下线/重启持久存在；运行时状态在 Session（Session.ts）。
 // 存储寻址一律 botId，name 只是显示属性与 mp:name:<n> 反查索引。
-// 注视是租约不持久化；home 只存身体朝向 yaw/pitch。
+// 注视是租约不持久化；坐标三槽位各自带维度，朝向独立存放（bodyRotation / headRotation）。
 
 import type { Vec3 } from "./Coords";
+import type { Point } from "./Location";
+import { CHUNK_LOAD_MODE } from "./ChunkLoad";
+import type { ChunkLoadConfig } from "./ChunkLoad";
 import type { AimResult } from "./FishingSpot";
 import type { HarvestKindId } from "./HarvestRules";
 import { normalizeBotName, validateBotName } from "./Identity";
-import { CURRENT_RECORD_VERSION, RECORD_VERSION_FIELD, validateByVersion } from "./RecordVersion";
+import {
+  CURRENT_RECORD_VERSION,
+  RECORD_VERSION_FIELD,
+  validateByVersion,
+} from "./RecordVersion";
 
 // ─── 工作模式与开关 ──
 
@@ -16,7 +23,17 @@ export type HarvestMode = `harvest_${HarvestKindId}`;
 
 /** WorkMode 枚举唯一真源（目录元数据见 Catalog.ts） */
 export type WorkMode =
-  "none" | "wander" | "mine" | "place" | "attack" | "fishing" | "raid" | "follow" | "vault" | "script" | HarvestMode;
+  | "none"
+  | "wander"
+  | "mine"
+  | "place"
+  | "attack"
+  | "fishing"
+  | "raid"
+  | "follow"
+  | "vault"
+  | "script"
+  | HarvestMode;
 
 /** 与 workMode 正交的独立开关 */
 export interface BotSwitches {
@@ -30,20 +47,33 @@ export interface BotSwitches {
 
 // ─── 点位与经验 ──
 
-/** 锚点点位：位置 + 身体朝向（yaw/pitch 平铺存法沿用 MC 角语义，弧度制不在此转换） */
-export interface HomePoint {
-  position: Vec3;
-  yaw: number;
-  pitch: number;
+/**
+ * 身体朝向（yaw）。
+ *
+ * **朝向 MUST NOT 混进坐标槽位**：坐标回答「在哪」，朝向回答「朝哪」，混在一起会让
+ * 「搬一个假人」顺带改朝向、「转一个假人」顺带改坐标。参考实现把两者分开之后，
+ * 出生/重生只需一次 teleport 就能同时写位置与朝向。
+ */
+export interface BodyRotation {
+  /** 水平朝向（度，MC 角语义） */
+  y: number;
 }
 
-/** 重生点：平铺 DimensionLocation 语义（F-08——setSpawnPoint 需平铺参数） */
-export interface RespawnPoint {
-  position: Vec3;
-  yaw: number;
-  pitch: number;
-  dimensionId: string;
+/** 头部朝向（pitch 为主，y 与身体一致时等于身体朝向） */
+export interface HeadRotation {
+  /** 俯仰（度） */
+  x: number;
+  /** 水平朝向（度） */
+  y: number;
 }
+
+/**
+ * 重生点、死亡点与当前坐标共用同一个点形状 `Point`（`{x,y,z,dimensionId}`）。
+ *
+ * 三者 MUST 是三份独立数据，各自带维度——记录级单一维度字段无法表达
+ * 「主世界挂机、重生点在下界」这种正常场景。
+ */
+export type RespawnPoint = Point;
 
 /** 经验记录（等级 + 级内进度 + 累计总值；换算见 XpMath.ts） */
 export interface ExperienceRecord {
@@ -65,7 +95,13 @@ export interface SerializedEffect {
 // ─── 物品仓引用 ──
 
 /** 装备槽名（主手不进仓——持久化六槽：五甲+副手） */
-export const EQUIP_SLOT_NAMES = ["head", "chest", "legs", "feet", "offhand"] as const;
+export const EQUIP_SLOT_NAMES = [
+  "head",
+  "chest",
+  "legs",
+  "feet",
+  "offhand",
+] as const;
 export type EquipSlotName = (typeof EQUIP_SLOT_NAMES)[number];
 
 /** 主背包格数（快捷栏 9 + 主背包 27） */
@@ -113,18 +149,36 @@ export function isBindingShape(value: unknown): value is StorageBinding {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Partial<StorageBinding>;
   // 版本字段宽容：旧表没有它，或写着当前版本都算合法；不参与记录迁移链
-  if (v.bindingVersion !== undefined && v.bindingVersion !== CURRENT_BINDING_VERSION) return false;
+  if (
+    v.bindingVersion !== undefined &&
+    v.bindingVersion !== CURRENT_BINDING_VERSION
+  )
+    return false;
   if (typeof v.regionId !== "string" || v.regionId.length === 0) return false;
   return (
-    isSlotMapShape(v.inv, (k) => Number(k) >= 0 && Number(k) < INVENTORY_SIZE) &&
-    isSlotMapShape(v.equip, (k) => (EQUIP_SLOT_NAMES as readonly string[]).includes(k))
+    isSlotMapShape(
+      v.inv,
+      (k) => Number(k) >= 0 && Number(k) < INVENTORY_SIZE,
+    ) &&
+    isSlotMapShape(v.equip, (k) =>
+      (EQUIP_SLOT_NAMES as readonly string[]).includes(k),
+    )
   );
 }
 
-function isSlotMapShape(value: unknown, keyOk: (key: string) => boolean): value is Record<string, number> {
+function isSlotMapShape(
+  value: unknown,
+  keyOk: (key: string) => boolean,
+): value is Record<string, number> {
   if (typeof value !== "object" || value === null) return false;
   for (const [k, sid] of Object.entries(value)) {
-    if (!keyOk(k) || typeof sid !== "number" || !Number.isInteger(sid) || sid < 0) return false;
+    if (
+      !keyOk(k) ||
+      typeof sid !== "number" ||
+      !Number.isInteger(sid) ||
+      sid < 0
+    )
+      return false;
   }
   return true;
 }
@@ -160,12 +214,18 @@ export interface BotRecord {
   name: string;
   /** 主人身份键（playerKey 口径）；null = 无主（仅管理员可管理） */
   ownerKey: string | null;
-  /** 归属维度（最后已知/家点所在） */
-  dimensionId: string;
-  /** 家点：下线/出生锚点 + 身体朝向 */
-  home: HomePoint;
-  /** 重生点（实体侧双写义务见 F-08；null=用世界默认） */
-  respawnPoint: RespawnPoint | null;
+  /** 当前坐标（唯一写入口=位置改变事件的写回；自带维度） */
+  position: Point;
+  /** 重生点（缺省等于创建位置；只被显式设定改变，自带维度） */
+  respawnPoint: Point;
+  /** 死亡点（最近一次死亡的位置；从未死亡时缺省） */
+  deathPoint?: Point;
+  /** 身体朝向（与坐标分离存放） */
+  bodyRotation: BodyRotation;
+  /** 头部朝向（与坐标分离存放） */
+  headRotation: HeadRotation;
+  /** 常加载档位（对象形状，`{ mode }`；缺字段/非法取值一律按 `none` 读） */
+  chunkLoad: ChunkLoadConfig;
   /** 工作模式（显式单选） */
   workMode: WorkMode;
   /** 正交开关组 */
@@ -209,10 +269,15 @@ export interface NewRecordParams {
   botId: number;
   rawName: string;
   ownerKey: string | null;
-  home: HomePoint;
-  dimensionId: string;
+  /** 生成位置（自带维度）；同时作为当前坐标与重生点的初值 */
+  position: Point;
+  /** 生成朝向（身体 yaw 与头部 pitch；缺省朝正南且平视） */
+  bodyYaw?: number;
+  headPitch?: number;
   regionId: string;
   now: number;
+  /** 常加载档位（缺省 `none`；表单入口在调用方传 `inherit57`） */
+  chunkLoadMode?: string;
 }
 
 /**
@@ -220,21 +285,30 @@ export interface NewRecordParams {
  * @param params - 初始态
  * @returns 记录与名字校验错误（错误串或 undefined）；有错时记录仍返回（调用方判错丢弃）
  */
-export function createRecord(params: NewRecordParams): { record: BotRecord; nameError?: string } {
+export function createRecord(params: NewRecordParams): {
+  record: BotRecord;
+  nameError?: string;
+} {
   const name = normalizeBotName(params.rawName);
+  const yaw =
+    typeof params.bodyYaw === "number" && Number.isFinite(params.bodyYaw)
+      ? params.bodyYaw
+      : 0;
+  const pitch =
+    typeof params.headPitch === "number" && Number.isFinite(params.headPitch)
+      ? params.headPitch
+      : 0;
   const record: BotRecord = {
     [RECORD_VERSION_FIELD]: CURRENT_RECORD_VERSION,
     botId: params.botId,
     name,
     ownerKey: params.ownerKey,
-    dimensionId: params.dimensionId,
-    home: params.home,
-    respawnPoint: {
-      position: params.home.position,
-      yaw: params.home.yaw,
-      pitch: params.home.pitch,
-      dimensionId: params.dimensionId,
-    },
+    // 当前坐标与重生点都以生成位置初始化；死亡点留空（从未死亡，编造一个值是错的）
+    position: { ...params.position },
+    respawnPoint: { ...params.position },
+    bodyRotation: { y: yaw },
+    headRotation: { x: pitch, y: yaw },
+    chunkLoad: { mode: params.chunkLoadMode ?? CHUNK_LOAD_MODE.NONE },
     workMode: "none",
     switches: { sneaking: false, autoRespawn: false, ownerDownOffline: false },
     tags: [],

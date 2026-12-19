@@ -1,6 +1,6 @@
 {
   "name": "@mc-toolchain/mockplayer3",
-  "version": "3.0.33",
+  "version": "3.1.0",
   "productName": "模拟玩家III",
   "description": "模拟玩家（假人）v3 重写 - 单会话模型、资源租约、显式生命周期管线",
   "author": {

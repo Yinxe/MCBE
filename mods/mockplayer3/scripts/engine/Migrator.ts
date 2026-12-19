@@ -9,7 +9,13 @@
 // 写不进仓（区域未就绪/仓满）的格不删键并落标记，就绪或升级后重启再导入；清扫跳过这些名字。
 // 其余物品键是上一轮成功迁移后的遗留，按旧行为清扫（不把旧物品复活进新仓）。
 
-import { EnchantmentType, ItemLockMode, ItemStack, Potions, world } from "@minecraft/server";
+import {
+  EnchantmentType,
+  ItemLockMode,
+  ItemStack,
+  Potions,
+  world,
+} from "@minecraft/server";
 import {
   isLegacyItemResidueKey,
   isLegacyRecordKey,
@@ -28,7 +34,7 @@ import { storageUnavailableReason } from "../domain/Compat";
 import type { EquipSlotName } from "../domain/Record";
 import type { BotRecord } from "../domain/Record";
 import type { ItemVault } from "./ItemVault";
-import { customDimensionFailure } from "./Rig";
+import { customDimensionFailure } from "./Compat";
 import { CONFIG_KEY, LEGACY_PENDING_PREFIX } from "./RecordStore";
 import { readJson, removeKey, writeJson } from "./Dp";
 import type { SaveGate } from "./SaveGate";
@@ -76,13 +82,18 @@ interface LegacyItemKeys {
 export class Migrator {
   constructor(
     private readonly gate: SaveGate,
-    private readonly vault: ItemVault
+    private readonly vault: ItemVault,
   ) {}
 
   /** 是否存在旧键空间（启动自动执行判定；旧包卸载后自然永假） */
   hasLegacyData(): boolean {
     for (const id of world.getDynamicPropertyIds()) {
-      if (id === LEGACY_CONFIG_KEY || isLegacyRecordKey(id) || isLegacyItemResidueKey(id)) return true;
+      if (
+        id === LEGACY_CONFIG_KEY ||
+        isLegacyRecordKey(id) ||
+        isLegacyItemResidueKey(id)
+      )
+        return true;
     }
     return false;
   }
@@ -98,7 +109,10 @@ export class Migrator {
       if (isLegacyRecordKey(id)) keys.push(id);
       const parsed = parseLegacyItemKey(id);
       if (parsed?.slot) {
-        const g = itemKeys.get(parsed.name) ?? { inv: new Map(), equip: new Map() };
+        const g = itemKeys.get(parsed.name) ?? {
+          inv: new Map(),
+          equip: new Map(),
+        };
         if (parsed.slot.kind === "inv") g.inv.set(parsed.slot.slot, id);
         else g.equip.set(parsed.slot.slot, id);
         itemKeys.set(parsed.name, g);
@@ -118,7 +132,10 @@ export class Migrator {
     const regionId = this.vault.ensureRegionId();
     if (!regionId) {
       // 中止原因照抄注册结论，玩家与管理员的提示同源
-      const cause = storageUnavailableReason(customDimensionFailure(), this.vault.lastRegisterError());
+      const cause = storageUnavailableReason(
+        customDimensionFailure(),
+        this.vault.lastRegisterError(),
+      );
       report.aborted = `${cause}（旧键全部保留，稍后重试）`;
       return report;
     }
@@ -136,7 +153,10 @@ export class Migrator {
       const bindKey = legacyBindingKey(legacyName);
       const raw = readJson<unknown>(key);
       if (raw === undefined) {
-        report.failures.push({ legacyName: displayName, error: "旧记录缺失或 JSON 损坏（保留旧键）" });
+        report.failures.push({
+          legacyName: displayName,
+          error: "旧记录缺失或 JSON 损坏（保留旧键）",
+        });
         continue;
       }
       // 绑定表：键存在但解析失败 → 传 {} 触发"损坏按空仓"报备；键缺失 → undefined（正常空仓）
@@ -145,7 +165,12 @@ export class Migrator {
         legacyBinding = readJson<unknown>(bindKey) ?? {};
       }
       const botId = this.gate.allocateBotId(); // 失败条消耗的 botId 不回收（空洞无害，幂等以名字索引为准）
-      const outcome = migrateRecord(raw, { botId, now, defaultRegionId: regionId, legacyBinding });
+      const outcome = migrateRecord(raw, {
+        botId,
+        now,
+        defaultRegionId: regionId,
+        legacyBinding,
+      });
       if (!outcome.ok) {
         report.failures.push({ legacyName: displayName, error: outcome.error });
         continue;
@@ -153,7 +178,8 @@ export class Migrator {
       const { record, binding, notices } = outcome;
       try {
         if (binding) this.vault.adoptBinding(botId, binding); // 零复制采纳：物品仍在原 NBT 木桶槽位
-        if (!this.gate.saveRecord(record)) throw new Error("记录不变量校验拒写");
+        if (!this.gate.saveRecord(record))
+          throw new Error("记录不变量校验拒写");
         this.gate.claimName(record.name, botId);
         removeKey(key);
         removeKey(bindKey);
@@ -164,11 +190,19 @@ export class Migrator {
         this.gate.releaseName(record.name);
         this.gate.deleteRecord(botId);
         this.vault.discardBinding(botId);
-        report.failures.push({ legacyName: displayName, error: `写入被拒已回滚（旧键保留）：${e?.message ?? e}` });
+        report.failures.push({
+          legacyName: displayName,
+          error: `写入被拒已回滚（旧键保留）：${e?.message ?? e}`,
+        });
       }
     }
     // 物品阶段独立于记录迁移：记录可能上一次就迁走了，物品键还挂着待迁标记等这次导入
-    const pendingNames = this.importPendingItems(itemKeys, nameIndex, migratedKeys, report);
+    const pendingNames = this.importPendingItems(
+      itemKeys,
+      nameIndex,
+      migratedKeys,
+      report,
+    );
     this.sweepItemResidue(report, pendingNames);
     this.prunePendingMarks(itemKeys);
     return report;
@@ -180,12 +214,16 @@ export class Migrator {
   private migrateConfig(report: MigrateReport): void {
     if (typeof world.getDynamicProperty(LEGACY_CONFIG_KEY) !== "string") return;
     if (world.getDynamicProperty(CONFIG_KEY) === undefined) {
-      const { value, notices } = migrateLegacyConfig(readJson<unknown>(LEGACY_CONFIG_KEY) ?? {});
+      const { value, notices } = migrateLegacyConfig(
+        readJson<unknown>(LEGACY_CONFIG_KEY) ?? {},
+      );
       writeJson(CONFIG_KEY, value);
       report.configMigrated = true;
       report.configNotices = notices;
     } else {
-      report.configNotices = ["v2 全局配置已存在，旧 mockplayer:config 不覆盖、仅清理"];
+      report.configNotices = [
+        "v2 全局配置已存在，旧 mockplayer:config 不覆盖、仅清理",
+      ];
     }
     removeKey(LEGACY_CONFIG_KEY);
   }
@@ -194,9 +232,16 @@ export class Migrator {
    * 旧 DP JSON 物品 → NBT 仓：逐格"读 → 解码 → 写 → 写成功才删键"。
    * @returns 仍有键留在世界（写入失败）的格数
    */
-  private importLegacyItems(botId: number, keys: LegacyItemKeys, report: MigrateReport): number {
+  private importLegacyItems(
+    botId: number,
+    keys: LegacyItemKeys,
+    report: MigrateReport,
+  ): number {
     let left = 0;
-    const importOne = (key: string, write: (item: ItemStack) => boolean): void => {
+    const importOne = (
+      key: string,
+      write: (item: ItemStack) => boolean,
+    ): void => {
       const raw = world.getDynamicProperty(key);
       if (typeof raw !== "string") {
         // 键无值：没有物品可丢
@@ -212,7 +257,9 @@ export class Migrator {
         report.itemSlots.dropped++;
         return;
       }
-      const item = isSerializedItemShape(data) ? decodeLegacyItem(data) : undefined;
+      const item = isSerializedItemShape(data)
+        ? decodeLegacyItem(data)
+        : undefined;
       if (!item) {
         removeKey(key);
         report.itemSlots.dropped++;
@@ -227,8 +274,10 @@ export class Migrator {
         left++;
       }
     };
-    for (const [slot, key] of keys.inv) importOne(key, (item) => this.vault.saveSlot(botId, slot, item));
-    for (const [slot, key] of keys.equip) importOne(key, (item) => this.vault.saveEquipSlot(botId, slot, item));
+    for (const [slot, key] of keys.inv)
+      importOne(key, (item) => this.vault.saveSlot(botId, slot, item));
+    for (const [slot, key] of keys.equip)
+      importOne(key, (item) => this.vault.saveEquipSlot(botId, slot, item));
     return left;
   }
 
@@ -246,7 +295,7 @@ export class Migrator {
     itemKeys: Map<string, LegacyItemKeys>,
     nameIndex: Map<string, number>,
     migratedKeys: ReadonlySet<string>,
-    report: MigrateReport
+    report: MigrateReport,
   ): Set<string> {
     const pending = new Set<string>();
     for (const [legacyName, groups] of itemKeys) {
@@ -268,13 +317,19 @@ export class Migrator {
       try {
         left = this.importLegacyItems(botId, groups, report);
       } catch (e: any) {
-        report.failures.push({ legacyName: displayName, error: `旧物品导入异常（键保留）: ${e?.message ?? e}` });
+        report.failures.push({
+          legacyName: displayName,
+          error: `旧物品导入异常（键保留）: ${e?.message ?? e}`,
+        });
       }
       if (left > 0) {
         this.markPending(markerKey, left);
         pending.add(legacyName);
         const entry = report.migrated.find((m) => m.name === displayName);
-        if (entry) entry.notices.push(`旧物品 ${left} 格待迁（写入未完成，键与标记保留，就绪后再迁）`);
+        if (entry)
+          entry.notices.push(
+            `旧物品 ${left} 格待迁（写入未完成，键与标记保留，就绪后再迁）`,
+          );
       } else {
         removeKey(markerKey);
       }
@@ -293,7 +348,9 @@ export class Migrator {
   }
 
   /** 清掉已无物品键的待迁标记（导入完成或人工清理后） */
-  private prunePendingMarks(itemKeys: ReadonlyMap<string, LegacyItemKeys>): void {
+  private prunePendingMarks(
+    itemKeys: ReadonlyMap<string, LegacyItemKeys>,
+  ): void {
     for (const id of world.getDynamicPropertyIds()) {
       if (!id.startsWith(LEGACY_PENDING_PREFIX)) continue;
       if (!itemKeys.has(id.slice(LEGACY_PENDING_PREFIX.length))) removeKey(id);
@@ -305,7 +362,10 @@ export class Migrator {
    * @param report - 迁移清单（就地累计）
    * @param keepNames - 仍有待迁物品的旧名：这些键一律保留，清扫不得吞掉未导入的物品
    */
-  private sweepItemResidue(report: MigrateReport, keepNames: ReadonlySet<string>): void {
+  private sweepItemResidue(
+    report: MigrateReport,
+    keepNames: ReadonlySet<string>,
+  ): void {
     for (const id of world.getDynamicPropertyIds()) {
       if (!isLegacyItemResidueKey(id)) continue;
       const parsed = parseLegacyItemKey(id);
@@ -339,27 +399,41 @@ function decodeLegacyItem(data: LegacySerializedItem): ItemStack | undefined {
     // 旧 JSON 的 lockMode 是自由文本；按 ItemLockMode 白名单过滤，
     // 未知值只跳过该属性不丢整件物品
     if (data.lockMode === "inventory" || data.lockMode === "slot") {
-      item.lockMode = data.lockMode === "inventory" ? ItemLockMode.inventory : ItemLockMode.slot;
+      item.lockMode =
+        data.lockMode === "inventory"
+          ? ItemLockMode.inventory
+          : ItemLockMode.slot;
     }
     if (data.lore && data.lore.length > 0) item.setLore(data.lore);
-    if (data.canDestroy && data.canDestroy.length > 0) item.setCanDestroy(data.canDestroy);
-    if (data.canPlaceOn && data.canPlaceOn.length > 0) item.setCanPlaceOn(data.canPlaceOn);
+    if (data.canDestroy && data.canDestroy.length > 0)
+      item.setCanDestroy(data.canDestroy);
+    if (data.canPlaceOn && data.canPlaceOn.length > 0)
+      item.setCanPlaceOn(data.canPlaceOn);
 
     if (data.damage !== undefined || data.unbreakable) {
-      const d = item.getComponent("minecraft:durability") as { damage?: number; unbreakable?: boolean } | undefined;
+      const d = item.getComponent("minecraft:durability") as
+        { damage?: number; unbreakable?: boolean } | undefined;
       if (d) {
         if (data.damage !== undefined) d.damage = data.damage;
         if (data.unbreakable) d.unbreakable = true;
       }
     }
 
-    if (data.enchantments && data.enchantments.length > 0 && item.hasComponent("minecraft:enchantable")) {
+    if (
+      data.enchantments &&
+      data.enchantments.length > 0 &&
+      item.hasComponent("minecraft:enchantable")
+    ) {
       const ench = item.getComponent("minecraft:enchantable") as
-        { addEnchantment(e: { type: EnchantmentType; level: number }): void } | undefined;
+        | { addEnchantment(e: { type: EnchantmentType; level: number }): void }
+        | undefined;
       if (ench) {
         for (const e of data.enchantments) {
           try {
-            ench.addEnchantment({ type: new EnchantmentType(e.id), level: e.level });
+            ench.addEnchantment({
+              type: new EnchantmentType(e.id),
+              level: e.level,
+            });
           } catch {
             // 单个附魔添加失败不影响其他
           }
@@ -370,7 +444,12 @@ function decodeLegacyItem(data: LegacySerializedItem): ItemStack | undefined {
     if (data.color && item.hasComponent("minecraft:dyeable")) {
       const d = item.getComponent("minecraft:dyeable") as
         { color?: { red: number; green: number; blue: number } } | undefined;
-      if (d) d.color = { red: data.color.red, green: data.color.green, blue: data.color.blue };
+      if (d)
+        d.color = {
+          red: data.color.red,
+          green: data.color.green,
+          blue: data.color.blue,
+        };
     }
 
     return item;

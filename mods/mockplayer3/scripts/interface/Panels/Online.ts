@@ -4,7 +4,11 @@
 
 import { system } from "@minecraft/server";
 import type { Player } from "@minecraft/server";
-import { color, ModalFormBuilder, trySendMessage } from "@mc-toolchain/mod-common";
+import {
+  color,
+  ModalFormBuilder,
+  trySendMessage,
+} from "@mc-toolchain/mod-common";
 import { isAdmin } from "../../domain/Permissions";
 import { BOT_MARKER_TAG } from "../../domain/Record";
 import {
@@ -34,17 +38,21 @@ export function showOnlineManagement(player: Player): void {
       const st = botStatus(record);
       const owner = ownerLabel(record, admin);
       const pos = st.online
-        ? (services.ops.readPose(record.botId)?.position ?? record.home.position)
-        : record.home.position;
-      const posSummary = `${formatPos(pos)}${color.darkGray} ${formatDimension(record.dimensionId)}`;
-      const tags = record.tags.filter((t) => t !== BOT_MARKER_TAG && !t.endsWith(":idle"));
+        ? (services.ops.readPose(record.botId)?.position ?? record.position)
+        : record.position;
+      const posSummary = `${formatPos(pos)}${color.darkGray} ${formatDimension(record.position.dimensionId)}`;
+      const tags = record.tags.filter(
+        (t) => t !== BOT_MARKER_TAG && !t.endsWith(":idle"),
+      );
       const tagSummary = tags.join(" ");
       const label =
         `${getStatusIcon(record)} ${color.playerName}${record.name}${owner ? ` ${owner}` : ""}` +
         ` ${color.accent}| ${posSummary}${tagSummary ? ` ${color.accent}[${tagSummary}]` : ""}`;
       f.toggle(`s${i}`, label, {
         defaultValue: initialState[i],
-        tooltip: initialState[i] ? "关闭此开关将下线该假人" : "开启此开关将上线该假人",
+        tooltip: initialState[i]
+          ? "关闭此开关将下线该假人"
+          : "开启此开关将上线该假人",
       });
     });
   }).then((vals) => {
@@ -56,7 +64,7 @@ export function showOnlineManagement(player: Player): void {
     });
     if (changes.length === 0) return;
     say(
-      `${color.success}正在更新 ${color.info}${changes.length}${color.success} 个模拟玩家的在线状态（安全上下线已内置排队与等待，无需外部冷却）...`
+      `${color.success}正在更新 ${color.info}${changes.length}${color.success} 个模拟玩家的在线状态（安全上下线已内置排队与等待，无需外部冷却）...`,
     );
     void system.run(async () => {
       for (const change of changes) {
@@ -72,8 +80,8 @@ export function showOnlineManagement(player: Player): void {
               say(
                 r.ok
                   ? `${color.success}${record.name} 已上线`
-                  : `${color.error}${record.name} 上线失败: ${r.reason ?? "unknown"}`
-              )
+                  : `${color.error}${record.name} 上线失败: ${r.reason ?? "unknown"}`,
+              ),
             );
           } else if (!target && onlineNow) {
             const r = await services.lifecycle.offline(record.botId, "command");
@@ -81,12 +89,16 @@ export function showOnlineManagement(player: Player): void {
               say(
                 r.ok
                   ? `${color.success}${record.name} 已下线`
-                  : `${color.error}${record.name} 下线失败: ${r.reason ?? "unknown"}`
-              )
+                  : `${color.error}${record.name} 下线失败: ${r.reason ?? "unknown"}`,
+              ),
             );
           }
         } catch (e) {
-          system.run(() => say(`${color.error}${snapshot.name} 状态切换失败: ${(e as Error).message}`));
+          system.run(() =>
+            say(
+              `${color.error}${snapshot.name} 状态切换失败: ${(e as Error).message}`,
+            ),
+          );
         }
       }
     });

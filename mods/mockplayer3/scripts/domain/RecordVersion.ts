@@ -10,10 +10,11 @@
 // 已发布的版本项只准追加、不准改写：它们是历史事实，改了就失去校验意义。
 
 import { isKnownMode } from "./Catalog";
+import { checkChunkLoad } from "./ChunkLoad";
 import { validateBotName } from "./Identity";
 
 /** 当前记录结构版本。新增一版时 +1，并在 RecordMigrate 里补一条「上一版 → 新版」迁移。 */
-export const CURRENT_RECORD_VERSION = 2;
+export const CURRENT_RECORD_VERSION = 3;
 
 /** 版本号字段名。 */
 export const RECORD_VERSION_FIELD = "recordVersion";
@@ -41,8 +42,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function describe(value: unknown): string {
   if (value === undefined) return "undefined";
   if (value === null) return "null";
-  if (typeof value === "string") return value.length > 40 ? `${JSON.stringify(value.slice(0, 40))}…` : JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (typeof value === "string")
+    return value.length > 40
+      ? `${JSON.stringify(value.slice(0, 40))}…`
+      : JSON.stringify(value);
+  if (typeof value === "number" || typeof value === "boolean")
+    return String(value);
   if (Array.isArray(value)) return `数组(${value.length})`;
   return "对象";
 }
@@ -52,20 +57,29 @@ function isFiniteNumber(value: unknown): value is number {
 }
 
 function checkFiniteNumber(value: unknown, label: string): string {
-  return isFiniteNumber(value) ? "" : `${label} 必须是有限数值，收到 ${describe(value)}`;
+  return isFiniteNumber(value)
+    ? ""
+    : `${label} 必须是有限数值，收到 ${describe(value)}`;
 }
 
 function checkNonEmptyString(value: unknown, label: string): string {
-  return typeof value === "string" && value.length > 0 ? "" : `${label} 必须是非空字符串，收到 ${describe(value)}`;
+  return typeof value === "string" && value.length > 0
+    ? ""
+    : `${label} 必须是非空字符串，收到 ${describe(value)}`;
 }
 
 /** 家点形状：位置 + 身体朝向（HomePoint） */
 function checkHomePoint(value: unknown, label: string): string {
-  if (!isPlainObject(value)) return `${label} 必须是对象，收到 ${describe(value)}`;
+  if (!isPlainObject(value))
+    return `${label} 必须是对象，收到 ${describe(value)}`;
   const position = value.position;
-  if (!isPlainObject(position)) return `${label}.position 必须是对象，收到 ${describe(position)}`;
+  if (!isPlainObject(position))
+    return `${label}.position 必须是对象，收到 ${describe(position)}`;
   for (const axis of ["x", "y", "z"] as const) {
-    const error = checkFiniteNumber(position[axis], `${label}.position.${axis}`);
+    const error = checkFiniteNumber(
+      position[axis],
+      `${label}.position.${axis}`,
+    );
     if (error) return error;
   }
   for (const angle of ["yaw", "pitch"] as const) {
@@ -79,7 +93,10 @@ function checkHomePoint(value: unknown, label: string): string {
 function checkRespawnPointShape(value: unknown, label: string): string {
   const homeError = checkHomePoint(value, label);
   if (homeError) return homeError;
-  return checkNonEmptyString((value as Record<string, unknown>).dimensionId, `${label}.dimensionId`);
+  return checkNonEmptyString(
+    (value as Record<string, unknown>).dimensionId,
+    `${label}.dimensionId`,
+  );
 }
 
 function checkNullValue(value: unknown): string {
@@ -87,13 +104,17 @@ function checkNullValue(value: unknown): string {
 }
 
 function checkBoolean(value: unknown, label: string): string {
-  return typeof value === "boolean" ? "" : `${label} 必须是布尔值，收到 ${describe(value)}`;
+  return typeof value === "boolean"
+    ? ""
+    : `${label} 必须是布尔值，收到 ${describe(value)}`;
 }
 
 function checkStringArray(value: unknown, label: string): string {
-  if (!Array.isArray(value)) return `${label} 必须是数组，收到 ${describe(value)}`;
+  if (!Array.isArray(value))
+    return `${label} 必须是数组，收到 ${describe(value)}`;
   for (const [index, item] of value.entries()) {
-    if (typeof item !== "string") return `${label}[${index}] 必须是字符串，收到 ${describe(item)}`;
+    if (typeof item !== "string")
+      return `${label}[${index}] 必须是字符串，收到 ${describe(item)}`;
   }
   return "";
 }
@@ -112,11 +133,14 @@ function acceptRepairedBy(): string {
 }
 
 function checkBotId(value: unknown): string {
-  return Number.isInteger(value) && (value as number) >= 1 ? "" : `botId 必须是正整数，收到 ${describe(value)}`;
+  return Number.isInteger(value) && (value as number) >= 1
+    ? ""
+    : `botId 必须是正整数，收到 ${describe(value)}`;
 }
 
 function checkName(value: unknown): string {
-  if (typeof value !== "string") return `name 必须是字符串，收到 ${describe(value)}`;
+  if (typeof value !== "string")
+    return `name 必须是字符串，收到 ${describe(value)}`;
   return validateBotName(value) ?? "";
 }
 
@@ -140,12 +164,15 @@ function checkRespawnPoint(value: unknown): string {
 }
 
 function checkWorkMode(value: unknown): string {
-  return isKnownMode(value) ? "" : `workMode 必须是目录内模式 id，收到 ${describe(value)}`;
+  return isKnownMode(value)
+    ? ""
+    : `workMode 必须是目录内模式 id，收到 ${describe(value)}`;
 }
 
 /** v2 的开关组：三个开关齐全（迁移动手补齐）。 */
 function checkSwitchesV2(value: unknown): string {
-  if (!isPlainObject(value)) return `switches 必须是对象，收到 ${describe(value)}`;
+  if (!isPlainObject(value))
+    return `switches 必须是对象，收到 ${describe(value)}`;
   for (const key of ["sneaking", "autoRespawn", "ownerDownOffline"] as const) {
     const error = checkBoolean(value[key], `switches.${key}`);
     if (error) return error;
@@ -158,12 +185,14 @@ function checkTags(value: unknown): string {
 }
 
 function checkInventoryRef(value: unknown): string {
-  if (!isPlainObject(value)) return `inventoryRef 必须是对象，收到 ${describe(value)}`;
+  if (!isPlainObject(value))
+    return `inventoryRef 必须是对象，收到 ${describe(value)}`;
   return checkNonEmptyString(value.regionId, "inventoryRef.regionId");
 }
 
 function checkExperience(value: unknown): string {
-  if (!isPlainObject(value)) return `experience 必须是对象，收到 ${describe(value)}`;
+  if (!isPlainObject(value))
+    return `experience 必须是对象，收到 ${describe(value)}`;
   for (const key of ["level", "progress", "totalXp"] as const) {
     const error = checkFiniteNumber(value[key], `experience.${key}`);
     if (error) return error;
@@ -172,9 +201,11 @@ function checkExperience(value: unknown): string {
 }
 
 function checkEffects(value: unknown): string {
-  if (!Array.isArray(value)) return `effects 必须是数组，收到 ${describe(value)}`;
+  if (!Array.isArray(value))
+    return `effects 必须是数组，收到 ${describe(value)}`;
   for (const [index, item] of value.entries()) {
-    if (!isPlainObject(item)) return `effects[${index}] 必须是对象，收到 ${describe(item)}`;
+    if (!isPlainObject(item))
+      return `effects[${index}] 必须是对象，收到 ${describe(item)}`;
     const idError = checkNonEmptyString(item.id, `effects[${index}].id`);
     if (idError) return idError;
     for (const key of ["durationTicks", "amplifier"] as const) {
@@ -193,7 +224,9 @@ function checkNullableString(value: unknown, label: string): string {
 
 function checkNullableObject(value: unknown, label: string): string {
   if (value === null) return "";
-  return isPlainObject(value) ? "" : `${label} 必须是对象或 null，收到 ${describe(value)}`;
+  return isPlainObject(value)
+    ? ""
+    : `${label} 必须是对象或 null，收到 ${describe(value)}`;
 }
 
 function checkNullableRespawnPoint(value: unknown): string {
@@ -231,7 +264,50 @@ function checkUpdatedAt(value: unknown): string {
 }
 
 function checkRecordVersionV2(value: unknown): string {
-  return value === 2 ? "" : `${RECORD_VERSION_FIELD} 必须为 2，收到 ${describe(value)}`;
+  return value === 2
+    ? ""
+    : `${RECORD_VERSION_FIELD} 必须为 2，收到 ${describe(value)}`;
+}
+
+// ─── v3 新增校验器：三个坐标槽位与朝向 ──
+
+/** 自带维度的点：三轴有限数 + 非空维度。小数必须合法（精确站位） */
+function checkPoint(value: unknown, label: string): string {
+  if (!isPlainObject(value))
+    return `${label} 必须是对象，收到 ${describe(value)}`;
+  for (const axis of ["x", "y", "z"] as const) {
+    const error = checkFiniteNumber(value[axis], `${label}.${axis}`);
+    if (error) return error;
+  }
+  return checkNonEmptyString(value.dimensionId, `${label}.dimensionId`);
+}
+
+/** 身体朝向 */
+function checkBodyRotation(value: unknown): string {
+  if (!isPlainObject(value))
+    return `bodyRotation 必须是对象，收到 ${describe(value)}`;
+  return checkFiniteNumber(value.y, "bodyRotation.y");
+}
+
+/** 头部朝向 */
+function checkHeadRotation(value: unknown): string {
+  if (!isPlainObject(value))
+    return `headRotation 必须是对象，收到 ${describe(value)}`;
+  for (const axis of ["x", "y"] as const) {
+    const error = checkFiniteNumber(value[axis], `headRotation.${axis}`);
+    if (error) return error;
+  }
+  return "";
+}
+
+function checkChunkLoadField(value: unknown): string {
+  return checkChunkLoad(value);
+}
+
+function checkRecordVersionV3(value: unknown): string {
+  return value === 3
+    ? ""
+    : `${RECORD_VERSION_FIELD} 必须为 3，收到 ${describe(value)}`;
 }
 
 // ─── 各版本的字段定义 ──
@@ -245,7 +321,9 @@ function checkRecordVersionV2(value: unknown): string {
  * 迁移自己的修复对象（见 `acceptRepairedBy`）。
  * v2 = 当前结构：版本号在案、字段齐全、`harvestKind` 已折进 `workMode` 且不得残留。
  */
-export const RECORD_VERSION_FIELDS: Readonly<Record<number, RecordVersionSpec>> = {
+export const RECORD_VERSION_FIELDS: Readonly<
+  Record<number, RecordVersionSpec>
+> = {
   1: {
     optional: new Set([
       "ownerKey",
@@ -312,7 +390,53 @@ export const RECORD_VERSION_FIELDS: Readonly<Record<number, RecordVersionSpec>> 
       effects: checkEffects,
       followTarget: (value) => checkNullableString(value, "followTarget"),
       workChestId: (value) => checkNullableString(value, "workChestId"),
-      fixedFishingSpot: (value) => checkNullableObject(value, "fixedFishingSpot"),
+      fixedFishingSpot: (value) =>
+        checkNullableObject(value, "fixedFishingSpot"),
+      lockFishingSpot: checkLockFishingSpot,
+      raidVictories: checkRaidVictories,
+      declaredOnline: checkDeclaredOnline,
+      resumeOnRestart: checkResumeOnRestart,
+      deathMark: checkDeathMark,
+      createdAt: checkCreatedAt,
+      updatedAt: checkUpdatedAt,
+    },
+  },
+
+  /**
+   * v3 = v2 + 坐标模型替换 + 常加载档位。
+   *
+   * **v3 引入的两处改动**：
+   * - 三个自带维度的点（`position` / `respawnPoint` / `deathPoint?`）取代家点与记录级维度；
+   *   朝向从坐标槽位里剥离成 `bodyRotation` / `headRotation`。
+   * - `chunkLoad` 为必填对象（`{ mode }`），半径由档位名承载，不得另立字段。
+   *
+   * **v3 必须没有 `home` 与记录级 `dimensionId`**：两者被禁止出现，否则「同一事实两个
+   * 存放处」成立，读写方迟早读到不同的值。
+   */
+  3: {
+    optional: new Set(["deathPoint"]),
+    forbidden: new Set(["home", "dimensionId", "harvestKind"]),
+    fields: {
+      [RECORD_VERSION_FIELD]: checkRecordVersionV3,
+      botId: checkBotId,
+      name: checkName,
+      ownerKey: checkOwnerKey,
+      position: (value) => checkPoint(value, "position"),
+      respawnPoint: (value) => checkPoint(value, "respawnPoint"),
+      deathPoint: (value) => checkPoint(value, "deathPoint"),
+      bodyRotation: checkBodyRotation,
+      headRotation: checkHeadRotation,
+      chunkLoad: checkChunkLoadField,
+      workMode: checkWorkMode,
+      switches: checkSwitchesV2,
+      tags: checkTags,
+      inventoryRef: checkInventoryRef,
+      experience: checkExperience,
+      effects: checkEffects,
+      followTarget: (value) => checkNullableString(value, "followTarget"),
+      workChestId: (value) => checkNullableString(value, "workChestId"),
+      fixedFishingSpot: (value) =>
+        checkNullableObject(value, "fixedFishingSpot"),
       lockFishingSpot: checkLockFishingSpot,
       raidVictories: checkRaidVictories,
       declaredOnline: checkDeclaredOnline,
@@ -343,7 +467,12 @@ export interface VersionDetection {
  */
 export function detectVersion(record: unknown): VersionDetection {
   if (!isPlainObject(record)) {
-    return { ok: false, version: 0, tooNew: false, reason: `记录必须是对象，收到 ${describe(record)}` };
+    return {
+      ok: false,
+      version: 0,
+      tooNew: false,
+      reason: `记录必须是对象，收到 ${describe(record)}`,
+    };
   }
 
   const raw = record[RECORD_VERSION_FIELD];
@@ -393,7 +522,10 @@ export interface VersionValidation {
  * @param record 待校验值
  * @param version 版本号（由 `detectVersion` 得到，不要猜）
  */
-export function validateByVersion(record: unknown, version: number): VersionValidation {
+export function validateByVersion(
+  record: unknown,
+  version: number,
+): VersionValidation {
   const spec = RECORD_VERSION_FIELDS[version];
   if (!spec) return { ok: false, errors: [`未知记录版本：${version}`] };
 
@@ -404,7 +536,8 @@ export function validateByVersion(record: unknown, version: number): VersionVali
   const errors: string[] = [];
 
   for (const field of spec.forbidden) {
-    if (record[field] !== undefined) errors.push(`${field} 不应存在于 v${version} 记录（已被合并或移除）`);
+    if (record[field] !== undefined)
+      errors.push(`${field} 不应存在于 v${version} 记录（已被合并或移除）`);
   }
 
   for (const [field, check] of Object.entries(spec.fields)) {

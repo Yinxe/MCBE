@@ -4,8 +4,19 @@
 
 import { system, world } from "@minecraft/server";
 import type { Player } from "@minecraft/server";
-import { color, ModalFormBuilder, style, trySendMessage } from "@mc-toolchain/mod-common";
+import {
+  color,
+  ModalFormBuilder,
+  style,
+  trySendMessage,
+} from "@mc-toolchain/mod-common";
 import { parseCoordString } from "../../domain/Coords";
+import {
+  CHUNK_LOAD_MODES,
+  FORM_DEFAULT_CHUNK_LOAD,
+  CHUNK_LOAD_LABEL,
+  CHUNK_LOAD_HINT,
+} from "../../domain/ChunkLoad";
 import { uiViewer } from "../Kit";
 import { services } from "../../Composition";
 
@@ -20,18 +31,44 @@ export function showCreateForm(player: Player): void {
       defaultValue: "",
       tooltip: "格式: x y z，留空则生成在玩家当前位置",
     });
-    f.dropdown("dim", "维度", ["跟随玩家", "主世界 (overworld)", "下界 (nether)", "末地 (the_end)"], {
-      defaultValueIndex: 0,
-      tooltip: "假人所在的维度，跟随玩家则为当前维度",
-    });
-    f.toggle("copyPosture", style("复刻玩家体态（同步潜行/朝向）", color.playerName), {
-      defaultValue: true,
-      tooltip: "创建时复制玩家的潜行和面向方向",
-    });
+    f.dropdown(
+      "dim",
+      "维度",
+      ["跟随玩家", "主世界 (overworld)", "下界 (nether)", "末地 (the_end)"],
+      {
+        defaultValueIndex: 0,
+        tooltip: "假人所在的维度，跟随玩家则为当前维度",
+      },
+    );
+    f.toggle(
+      "copyPosture",
+      style("复刻玩家体态（同步潜行/朝向）", color.playerName),
+      {
+        defaultValue: true,
+        tooltip: "创建时复制玩家的潜行和面向方向",
+      },
+    );
     f.toggle("respawn", style("自动重生", color.playerName), {
       defaultValue: true,
       tooltip: "开启后假人死亡会自动复活到重生点",
     });
+    // 表单入口默认「继承 57 区块」：玩家造的是能干活的家用假人，默认带范围省一次往返。
+    // 其余入口（命令/迁移/兜底）默认 none——没有玩家在场做选择时不加载是唯一不需要解释的起点
+    f.dropdown(
+      "chunkLoad",
+      "常加载档位",
+      CHUNK_LOAD_MODES.map(
+        (mode) => `${CHUNK_LOAD_LABEL[mode]}：${CHUNK_LOAD_HINT[mode]}`,
+      ),
+      {
+        defaultValueIndex: Math.max(
+          0,
+          CHUNK_LOAD_MODES.indexOf(FORM_DEFAULT_CHUNK_LOAD),
+        ),
+        tooltip:
+          "档位决定假人周围多大一片区块保持加载；创建后可在假人面板里随时修改",
+      },
+    );
   }).then((vals) => {
     if (!vals) return;
     const say = (t: string) => trySendMessage(player, t);
@@ -45,7 +82,9 @@ export function showCreateForm(player: Player): void {
     if (coordRaw) {
       const r = parseCoordString(coordRaw, player.location);
       if (r.error || !r.value) {
-        say(`${color.warn}坐标解析失败：${r.error ?? "格式错误"}，已在原地创建`);
+        say(
+          `${color.warn}坐标解析失败：${r.error ?? "格式错误"}，已在原地创建`,
+        );
       } else {
         position = r.value;
       }
@@ -53,7 +92,11 @@ export function showCreateForm(player: Player): void {
     let dimensionId = player.dimension.id;
     const dimIdx = Number(vals.dim) || 0;
     if (dimIdx >= 1) {
-      const ids = ["minecraft:overworld", "minecraft:nether", "minecraft:the_end"];
+      const ids = [
+        "minecraft:overworld",
+        "minecraft:nether",
+        "minecraft:the_end",
+      ];
       try {
         dimensionId = world.getDimension(ids[dimIdx - 1]).id;
       } catch {
@@ -68,7 +111,22 @@ export function showCreateForm(player: Player): void {
 
     void system.run(async () => {
       const { lifecycle } = services;
-      const created = lifecycle.create(viewer, botName, { position, yaw, pitch }, dimensionId);
+      const modeIndex = Math.max(
+        0,
+        Number(
+          vals.chunkLoad ?? CHUNK_LOAD_MODES.indexOf(FORM_DEFAULT_CHUNK_LOAD),
+        ),
+      );
+      const chunkLoadMode =
+        CHUNK_LOAD_MODES[modeIndex] ?? FORM_DEFAULT_CHUNK_LOAD;
+      const created = lifecycle.create(
+        viewer,
+        botName,
+        { ...position, dimensionId },
+        yaw,
+        pitch,
+        chunkLoadMode,
+      );
       if (!created.ok) {
         say(`${color.error}${created.reason}`);
         return;
@@ -84,8 +142,8 @@ export function showCreateForm(player: Player): void {
         say(
           on.ok
             ? `${color.success}成功创建模拟玩家 ${color.playerName}${created.name ?? botName}`
-            : `${color.error}模拟玩家 ${color.playerName}${created.name ?? botName} ${color.error}已建档但上线失败: ${on.reason ?? "unknown"}`
-        )
+            : `${color.error}模拟玩家 ${color.playerName}${created.name ?? botName} ${color.error}已建档但上线失败: ${on.reason ?? "unknown"}`,
+        ),
       );
     });
   });

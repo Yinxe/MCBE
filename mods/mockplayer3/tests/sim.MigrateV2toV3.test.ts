@@ -33,7 +33,13 @@ type DpWorld = Map<string, string>;
 /** Migrator.run 同构模拟产物 */
 interface SimReport {
   found: number;
-  migrated: { name: string; botId: number; notices: string[]; invSlots: number; equipSlots: number }[];
+  migrated: {
+    name: string;
+    botId: number;
+    notices: string[];
+    invSlots: number;
+    equipSlots: number;
+  }[];
   skipped: string[];
   failures: { legacyName: string; error: string }[];
   configMigrated: boolean;
@@ -54,15 +60,21 @@ export function simulateMigration(
   dp: DpWorld,
   nameIndex: Map<string, number>,
   defaultRegionId: string,
-  canWriteVault = true
+  canWriteVault = true,
 ): SimReport {
   const keys: string[] = [];
-  const itemKeys = new Map<string, { inv: Map<number, string>; equip: Map<string, string> }>();
+  const itemKeys = new Map<
+    string,
+    { inv: Map<number, string>; equip: Map<string, string> }
+  >();
   for (const id of dp.keys()) {
     if (isLegacyRecordKey(id)) keys.push(id);
     const parsed = parseLegacyItemKey(id);
     if (parsed?.slot) {
-      const g = itemKeys.get(parsed.name) ?? { inv: new Map(), equip: new Map() };
+      const g = itemKeys.get(parsed.name) ?? {
+        inv: new Map(),
+        equip: new Map(),
+      };
       if (parsed.slot.kind === "inv") g.inv.set(parsed.slot.slot, id);
       else g.equip.set(parsed.slot.slot, id);
       itemKeys.set(parsed.name, g);
@@ -81,7 +93,9 @@ export function simulateMigration(
 
   // 配置：v2 键不存在才写，写后删旧键
   if (dp.has(LEGACY_CONFIG_KEY) && !dp.has(CONFIG_KEY)) {
-    const { value } = migrateLegacyConfig(JSON.parse(dp.get(LEGACY_CONFIG_KEY)!));
+    const { value } = migrateLegacyConfig(
+      JSON.parse(dp.get(LEGACY_CONFIG_KEY)!),
+    );
     dp.set(CONFIG_KEY, JSON.stringify(value));
     dp.delete(LEGACY_CONFIG_KEY);
     report.configMigrated = true;
@@ -106,12 +120,20 @@ export function simulateMigration(
         legacyBinding = {}; // 键在而 JSON 坏 → "损坏按空仓"报备路
       }
     }
-    const ctx: MigrateContext = { botId: nextBotId++, now: 1000, defaultRegionId, legacyBinding };
+    const ctx: MigrateContext = {
+      botId: nextBotId++,
+      now: 1000,
+      defaultRegionId,
+      legacyBinding,
+    };
     let outcome;
     try {
       outcome = migrateRecord(JSON.parse(dp.get(key)!), ctx);
     } catch {
-      report.failures.push({ legacyName: displayName, error: "旧记录 JSON 损坏（保留旧键）" });
+      report.failures.push({
+        legacyName: displayName,
+        error: "旧记录 JSON 损坏（保留旧键）",
+      });
       continue;
     }
     if (!outcome.ok) {
@@ -126,7 +148,8 @@ export function simulateMigration(
     migratedKeys.add(legacyName);
     // 写入新键空间（记录 + 绑定 + 名字索引）
     dp.set(`mp:bot:${outcome.record.botId}`, JSON.stringify(outcome.record));
-    if (adopted) dp.set(`mp:store:bind:${outcome.record.botId}`, JSON.stringify(adopted));
+    if (adopted)
+      dp.set(`mp:store:bind:${outcome.record.botId}`, JSON.stringify(adopted));
     dp.set(`mp:name:${outcome.record.name}`, String(outcome.record.botId));
     const entry = {
       name: outcome.record.name,
@@ -202,7 +225,9 @@ export function simulateMigration(
     if (!itemKeys.has(id.slice(PENDING_PREFIX.length))) dp.delete(id);
   }
 
-  report.residualKeys = [...dp.keys()].filter((k) => k.startsWith(LEGACY_DP_PREFIX));
+  report.residualKeys = [...dp.keys()].filter((k) =>
+    k.startsWith(LEGACY_DP_PREFIX),
+  );
   return report;
 }
 
@@ -225,7 +250,11 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
       ownerName: "阿新",
       online: true,
       death: false,
-      tags: ["mockplayer:tag:bot", "mockplayer:tag:respawn", "mockplayer:tag:autoMine"],
+      tags: [
+        "mockplayer:tag:bot",
+        "mockplayer:tag:respawn",
+        "mockplayer:tag:autoMine",
+      ],
       workMode: "定点挖掘",
       isSneaking: true,
       lastPoint: {
@@ -243,7 +272,7 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
         { id: "minecraft:speed", duration: 200, amplifier: 1 },
         { id: "minecraft:regeneration", duration: 0, amplifier: 0 },
       ],
-    })
+    }),
   );
   dp.set(
     legacyBindingKey("sim-矿工"),
@@ -251,7 +280,7 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
       regionId: "mockplayer:test:1:1",
       inv: { "0": 3, "1": 7, "2": 12, "3": 15, "4": 21, "8": 30 },
       equip: { head: 41, chest: 42, legs: 43, feet: 44, offhand: 52 },
-    })
+    }),
   );
 
   // 假人②：早期 DP JSON 物品档（inv 三格 + 装备两格 + 一格坏 JSON）
@@ -263,10 +292,17 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
       online: false,
       tags: ["mockplayer:tag:bot"],
       aiBehavior: "fishing",
-      lastPoint: { location: { x: 5, y: 70, z: 5 }, dimension: "minecraft:overworld", rotation: { x: 0, y: 90 } },
-    })
+      lastPoint: {
+        location: { x: 5, y: 70, z: 5 },
+        dimension: "minecraft:overworld",
+        rotation: { x: 0, y: 90 },
+      },
+    }),
   );
-  dp.set(`${LEGACY_DP_PREFIX}$渔夫:inv:0`, JSON.stringify({ typeId: "minecraft:cod", amount: 3 }));
+  dp.set(
+    `${LEGACY_DP_PREFIX}$渔夫:inv:0`,
+    JSON.stringify({ typeId: "minecraft:cod", amount: 3 }),
+  );
   dp.set(
     `${LEGACY_DP_PREFIX}$渔夫:inv:1`,
     JSON.stringify({
@@ -274,23 +310,40 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
       amount: 1,
       damage: 32,
       enchantments: [{ id: "mending", level: 1 }],
-    })
+    }),
   );
   dp.set(`${LEGACY_DP_PREFIX}$渔夫:inv:2`, "{坏 JSON");
   dp.set(
     `${LEGACY_DP_PREFIX}$渔夫:equip:head`,
-    JSON.stringify({ typeId: "minecraft:leather_helmet", color: { red: 255, green: 0, blue: 0 } })
+    JSON.stringify({
+      typeId: "minecraft:leather_helmet",
+      color: { red: 255, green: 0, blue: 0 },
+    }),
   );
 
   // 假人③：已迁移同名（mp:name 索引在）——应幂等跳过、旧记录键保留
-  dp.set(`${LEGACY_DP_PREFIX}守卫`, JSON.stringify({ name: "守卫", lastPoint: { location: { x: 1, y: 2, z: 3 } } }));
-  dp.set(`${LEGACY_DP_PREFIX}守卫:inv:0`, JSON.stringify({ typeId: "minecraft:stone", amount: 64 })); // 孤儿残留 → 清扫
+  dp.set(
+    `${LEGACY_DP_PREFIX}守卫`,
+    JSON.stringify({
+      name: "守卫",
+      lastPoint: { location: { x: 1, y: 2, z: 3 } },
+    }),
+  );
+  dp.set(
+    `${LEGACY_DP_PREFIX}守卫:inv:0`,
+    JSON.stringify({ typeId: "minecraft:stone", amount: 64 }),
+  ); // 孤儿残留 → 清扫
   const nameIndex = new Map<string, number>([["sim-守卫", 9]]); // v3 索引键为规范化名
 
   // 全局配置 + 更早期缺点位的坏档（应拒绝并保留旧键）
   dp.set(
     LEGACY_CONFIG_KEY,
-    JSON.stringify({ defaultQuota: 8, defaultOnlineQuota: 4, admins: ["腐竹"], menuTriggerItemId: "minecraft:stick" })
+    JSON.stringify({
+      defaultQuota: 8,
+      defaultOnlineQuota: 4,
+      admins: ["腐竹"],
+      menuTriggerItemId: "minecraft:stick",
+    }),
   );
   dp.set(`${LEGACY_DP_PREFIX}残记录`, JSON.stringify({ name: "残记录" }));
 
@@ -308,13 +361,13 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
   assert.equal(minerRecord.switches.sneaking, true);
   assert.equal(minerRecord.switches.autoRespawn, true);
   assert.equal(minerRecord.declaredOnline, true);
-  assert.equal(minerRecord.home.position.x, 100.5);
+  assert.equal(minerRecord.position.x, 100.5);
   assert.equal(minerRecord.experience.level, 12);
   assert.equal(minerRecord.effects.length, 1); // 到期效果不回放
   assert.equal(fisher.name, "sim-渔夫"); // "$"→"sim-" 规范化
   assert.equal(
     fisher.notices.some((n) => n.includes("aiBehavior")),
-    true
+    true,
   );
 
   // ── 背包/装备物品完整性 ──
@@ -340,8 +393,12 @@ test("v2→v3 升级模拟：三假人（全量档/无主空仓档/已迁幂等�
   assert.equal(rep.configMigrated, true);
   assert.equal(dp.has(LEGACY_CONFIG_KEY), false);
   // 旧键空间终态：只剩跳过条与失败条的记录键（可再迁），物品键归零
-  assert.deepEqual(rep.residualKeys.sort(), ["mockplayer:players:守卫", "mockplayer:players:残记录"]);
-  for (const id of dp.keys()) assert.ok(!isLegacyItemResidueKey(id), `残留物品键未清扫: ${id}`);
+  assert.deepEqual(rep.residualKeys.sort(), [
+    "mockplayer:players:守卫",
+    "mockplayer:players:残记录",
+  ]);
+  for (const id of dp.keys())
+    assert.ok(!isLegacyItemResidueKey(id), `残留物品键未清扫: ${id}`);
 });
 
 test("兼容模式→升级：写不进仓的旧物品键留键留标记，升级后导入且不被清扫吞掉", () => {
@@ -350,11 +407,21 @@ test("兼容模式→升级：写不进仓的旧物品键留键留标记，升�
     `${LEGACY_DP_PREFIX}sim-渔夫`,
     JSON.stringify({
       name: "sim-渔夫",
-      lastPoint: { location: { x: 5, y: 70, z: 5 }, dimension: "minecraft:overworld", rotation: { x: 0, y: 90 } },
-    })
+      lastPoint: {
+        location: { x: 5, y: 70, z: 5 },
+        dimension: "minecraft:overworld",
+        rotation: { x: 0, y: 90 },
+      },
+    }),
   );
-  dp.set(`${LEGACY_DP_PREFIX}sim-渔夫:inv:0`, JSON.stringify({ typeId: "minecraft:cod", amount: 3 }));
-  dp.set(`${LEGACY_DP_PREFIX}sim-渔夫:equip:head`, JSON.stringify({ typeId: "minecraft:leather_helmet", amount: 1 }));
+  dp.set(
+    `${LEGACY_DP_PREFIX}sim-渔夫:inv:0`,
+    JSON.stringify({ typeId: "minecraft:cod", amount: 3 }),
+  );
+  dp.set(
+    `${LEGACY_DP_PREFIX}sim-渔夫:equip:head`,
+    JSON.stringify({ typeId: "minecraft:leather_helmet", amount: 1 }),
+  );
   const nameIndex = new Map<string, number>();
 
   // 第一次启动：记录照迁，仓写不进去（低版本/区块未就绪）→ 物品键与待迁标记都留下
@@ -365,12 +432,12 @@ test("兼容模式→升级：写不进仓的旧物品键留键留标记，升�
   assert.equal(first.sweptItemKeys, 0, "待迁物品键不得被清扫");
   assert.ok(
     [...dp.keys()].some((k) => k.endsWith(":inv:0")),
-    "物品键必须留在世界"
+    "物品键必须留在世界",
   );
   assert.ok(dp.has(`${PENDING_PREFIX}sim-渔夫`), "必须写下待迁标记");
   assert.ok(
     first.migrated[0]!.notices.some((n) => n.includes("待迁")),
-    "记录里要有待迁报备"
+    "记录里要有待迁报备",
   );
 
   // 第二次启动（仍未就绪）：键与标记继续保留，清扫依然不碰
@@ -380,7 +447,7 @@ test("兼容模式→升级：写不进仓的旧物品键留键留标记，升�
   assert.equal(second.sweptItemKeys, 0);
   assert.ok(
     [...dp.keys()].some((k) => k.endsWith(":inv:0")),
-    "物品键仍在世界"
+    "物品键仍在世界",
   );
 
   // 升级后启动：仓可写 → 按标记导入并删键、清标记
@@ -388,6 +455,7 @@ test("兼容模式→升级：写不进仓的旧物品键留键留标记，升�
   assert.equal(third.itemSlots.migrated, 2);
   assert.equal(third.itemSlots.pending, 0);
   assert.equal(third.sweptItemKeys, 0);
-  for (const id of dp.keys()) assert.ok(!isLegacyItemResidueKey(id), `导入成功后物品键应删净: ${id}`);
+  for (const id of dp.keys())
+    assert.ok(!isLegacyItemResidueKey(id), `导入成功后物品键应删净: ${id}`);
   assert.ok(!dp.has(`${PENDING_PREFIX}sim-渔夫`), "导入完成后标记应清掉");
 });

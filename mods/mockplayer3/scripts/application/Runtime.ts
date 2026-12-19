@@ -6,7 +6,11 @@
 import type { BotRecord } from "../domain/Record";
 import type { GlobalConfig } from "../domain/Config";
 import { defaultConfig } from "../domain/Config";
-import type { LifecycleIntent, LifecycleState, TransitResult } from "../domain/State";
+import type {
+  LifecycleIntent,
+  LifecycleState,
+  TransitResult,
+} from "../domain/State";
 import { transit } from "../domain/State";
 import { Session } from "../domain/Session";
 import { FishingZones } from "../domain/FishingZone";
@@ -15,7 +19,12 @@ import type { RaidFlowState } from "../domain/RaidRules";
 import { createRaidFlowState } from "../domain/RaidRules";
 import type { VaultFlowState } from "../domain/VaultRules";
 import { createVaultFlowState } from "../domain/VaultRules";
-import { singleChunkAreaName, workAreaName } from "../engine/TickingAreas";
+import {
+  areaIdOf,
+  needsInheritLayer,
+  chunkLoadOf,
+  workAreaIdOf,
+} from "../domain/ChunkLoad";
 import { clock } from "../engine/Clock";
 
 export class Runtime {
@@ -104,7 +113,11 @@ export class Runtime {
 
   /** 上线管线入口：建立 SPAWNING 会话（epoch=0，SaveGate 天然挡常规写） */
   newSession(botId: number): Session {
-    const session = new Session(botId, `s${botId}#${++this.sessionSeq}`, clock.now());
+    const session = new Session(
+      botId,
+      `s${botId}#${++this.sessionSeq}`,
+      clock.now(),
+    );
     session.state = "SPAWNING";
     this.sessions.set(botId, session);
     return session;
@@ -186,13 +199,20 @@ export class Runtime {
     return ids;
   }
 
-  /** 存活区域名集合（孤儿清扫白名单；共享辅助名不在列） */
+  /**
+   * 存活区域名集合（孤儿清扫白名单）。
+   *
+   * **只由在线假人的档位推导**：继承层区名按身份派生，作业保活区按身份派生；
+   * 未在线或档位不需要继承层的假人不该有区，于是它们的残留会被对账清掉。
+   */
   liveAreaNames(): ReadonlySet<string> {
     const names = new Set<string>();
-    for (const s of this.sessions.values()) {
-      names.add(singleChunkAreaName(s.botId)); // 下线保活/在途单区块档
-      const st = this.stateOf(s.botId);
-      if (st === "ACTIVE" || st === "WORKING") names.add(workAreaName(s.botId)); // 作业中工作保活档
+    for (const session of this.sessions.values()) {
+      const record = this.records.get(session.botId);
+      if (!record) continue;
+      if (needsInheritLayer(chunkLoadOf(record)))
+        names.add(areaIdOf(session.botId));
+      names.add(workAreaIdOf(session.botId)); // 作业中临时区：保守保留，停机时由能力自己释放
     }
     return names;
   }

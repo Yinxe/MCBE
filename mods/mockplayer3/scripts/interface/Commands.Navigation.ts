@@ -41,7 +41,7 @@ export const NAVIGATION_COMMANDS: CommandSpec[] = [
     description: "传送到假人身边",
     usage: "mp:teleportbot <假人>",
     args: [{ name: "name", type: Param.String }],
-    execute(ctx, a) {
+    async execute(ctx, a) {
       if (!teleportEnabled()) {
         ctx.say(`${color.error}${TELEPORT_DISABLED_NOTICE}`);
         return;
@@ -66,7 +66,7 @@ export const NAVIGATION_COMMANDS: CommandSpec[] = [
     description: "让假人传送到玩家身边",
     usage: "mp:tphere <假人>",
     args: [{ name: "name", type: Param.String }],
-    execute(ctx, a) {
+    async execute(ctx, a) {
       if (!teleportEnabled()) {
         ctx.say(`${color.error}${TELEPORT_DISABLED_NOTICE}`);
         return;
@@ -81,7 +81,13 @@ export const NAVIGATION_COMMANDS: CommandSpec[] = [
         return;
       }
       const l = ctx.player.location;
-      const r = services.ops.teleportTo(t.botId, { x: l.x, y: l.y, z: l.z }, ctx.player.dimension.id, yaw, pitch);
+      // **必须走唯一传送入口**：它会同时刷新加载点；直接 teleportTo 会让弱加载点停在旧位置
+      const r = await services.lifecycle.teleportBot(t.botId, {
+        x: l.x,
+        y: l.y,
+        z: l.z,
+        dimensionId: ctx.player.dimension.id,
+      });
       ctx.say(
         r.ok
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已传送到你身边`

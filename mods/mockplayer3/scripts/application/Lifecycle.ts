@@ -9,25 +9,53 @@
 // - 每一步失败自清现场（断开/区域释放/状态回退），绝不留半吊子会话。
 
 import { system } from "@minecraft/server";
-import type { BotRecord, BotSwitches, HomePoint, WorkMode } from "../domain/Record";
+import type { BotRecord, BotSwitches, WorkMode } from "../domain/Record";
+import type { Point } from "../domain/Location";
 import { createRecord } from "../domain/Record";
 import { CURRENT_RECORD_VERSION } from "../domain/RecordVersion";
 import type { Vec3 } from "../domain/Coords";
 import type { Viewer } from "../domain/Permissions";
-import { canCreate, canGoOnline, canManage, onlineQuotaFor } from "../domain/Permissions";
+import {
+  canCreate,
+  canGoOnline,
+  canManage,
+  onlineQuotaFor,
+} from "../domain/Permissions";
 import { normalizeChestName } from "../domain/WorkChest";
 import { UNLIMITED_QUOTA } from "../domain/Config";
 import { storageUnavailableReason } from "../domain/Compat";
 import { reconcileStartup, stateFlags } from "../domain/State";
-import { normalizeBotName, validateBotName, playerKey } from "../domain/Identity";
+import {
+  normalizeBotName,
+  validateBotName,
+  playerKey,
+} from "../domain/Identity";
 import { levelFromTotalXp } from "../domain/XpMath";
 import { clock } from "../engine/Clock";
 import { gaze } from "../engine/Gaze";
 import { entityGateway } from "../engine/EntityGateway";
 import { projectileTracker } from "../engine/ProjectileTracker";
-import { customDimensionFailure } from "../engine/Rig";
-import { singleChunkAreaName, tickingAreas, KEEPALIVE_FORCE_RELEASE_TICKS } from "../engine/TickingAreas";
-import { enqueueAux } from "../engine/AuxQueue";
+import { customDimensionFailure } from "../engine/Compat";
+import {
+  kickChunkLoad,
+  releaseChunkLoad,
+  switchAnchorForRespawn,
+} from "./ChunkLoadService";
+import { moveBot, recordObservedMove } from "./Movement";
+import { ensureChannel } from "./ChannelGuard";
+import type { MoveResult } from "./Movement";
+import { teleportWithOwnTicking } from "./TeleportService";
+import { dismountTickingOf, removeTickingOf } from "./TickingReconciler";
+import {
+  chunkLoadDeferNotice,
+  chunkLoadOf,
+  CHUNK_LOAD_MODES,
+  defersChunkLoad,
+  isValidMode,
+  planChunkLoadApply,
+  transitionOf,
+} from "../domain/ChunkLoad";
+import { applyChunkLoadChange } from "./ChunkLoadService";
 import { probeWorkChest, workChests } from "../engine/WorkChests";
 import type { EntityOps, ReclaimSelection } from "../engine/EntityOps";
 import type { ItemVault } from "../engine/ItemVault";
@@ -46,8 +74,6 @@ import type { WorkTransfer } from "./WorkTransfer";
 const RECONNECT_DELAY_TICKS = 20;
 /** respawn() 后实体就位的等待 */
 const RESPAWN_TAIL_TICKS = 20;
-/** 重启自动上线的延后（tick）：等世界与装置装配完再拉人 */
-const AUTO_ONLINE_DELAY_TICKS = 40;
 export class Lifecycle {
   /** 下线执行中标记（自己 disconnect 触发的 playerLeave 要忽略，避免重复下线） */
   private readonly offlineInFlight = new Set<number>();
@@ -61,39 +87,57 @@ export class Lifecycle {
     private readonly modes: Modes,
     private readonly events: BotEventBus,
     private readonly mailbox: Mailbox,
-    private readonly transfer: WorkTransfer
+    private readonly transfer: WorkTransfer,
   ) {}
 
   // ─── 创建 / 删除 ──
 
   /** 邮箱回执归一：null=意图被替换/作废/任务抛穿，转为可展示的失败 */
   private settled(p: Promise<ActionResult | null>): Promise<ActionResult> {
-    return p.then((r) => r ?? { ok: false, reason: "意图被替换或管线内部异常" });
+    return p.then(
+      (r) => r ?? { ok: false, reason: "意图被替换或管线内部异常" },
+    );
   }
 
   /** 建档：不生成实体——创建即 REGISTERED，上线是独立意图 */
-  create(viewer: Viewer, rawName: string, home: HomePoint, dimensionId: string): ActionResult {
+  create(
+    viewer: Viewer,
+    rawName: string,
+    position: Point,
+    bodyYaw: number,
+    headPitch: number,
+    chunkLoadMode?: string,
+  ): ActionResult {
     const cfg = this.runtime.config;
     const cc = canCreate(viewer, this.runtime.createdCount(viewer.key), cfg);
     if (!cc.ok) return { ok: false, reason: cc.reason };
     const regionId = this.vault.ensureRegionId();
     // 失败原因必须能照做：版本门禁结论优先，其次注册异常原文
     if (!regionId)
-      return { ok: false, reason: storageUnavailableReason(customDimensionFailure(), this.vault.lastRegisterError()) };
+      return {
+        ok: false,
+        reason: storageUnavailableReason(
+          customDimensionFailure(),
+          this.vault.lastRegisterError(),
+        ),
+      };
     const botId = this.saveGate.allocateBotId();
     const { record, nameError } = createRecord({
       botId,
       rawName,
       ownerKey: viewer.key,
-      home,
-      dimensionId,
+      position,
+      bodyYaw,
+      headPitch,
       regionId,
+      chunkLoadMode,
       now: Date.now(),
     });
     if (nameError) return { ok: false, reason: nameError };
     // 创建即开自动重生（记录级开关 mp:respawn 可关）
     record.switches.autoRespawn = true;
-    if (this.runtime.records.has(botId)) return { ok: false, reason: "身份计数器异常（botId 已有记录）" };
+    if (this.runtime.records.has(botId))
+      return { ok: false, reason: "身份计数器异常（botId 已有记录）" };
     if (this.saveGate.lookupBotId(record.name) !== undefined)
       return { ok: false, reason: `名字 ${record.name} 已被占用` };
     this.saveGate.claimName(record.name, botId);
@@ -110,7 +154,10 @@ export class Lifecycle {
     const record = this.runtime.record(botId);
     if (!record) return Promise.resolve({ ok: false, reason: "假人不存在" });
     if (!canManage(viewer, record, this.runtime.config)) {
-      return Promise.resolve({ ok: false, reason: "只有主人或管理员可删除该假人" });
+      return Promise.resolve({
+        ok: false,
+        reason: "只有主人或管理员可删除该假人",
+      });
     }
     return this.settled(
       this.mailbox.post(botId, "delete", async () => {
@@ -120,7 +167,7 @@ export class Lifecycle {
           if (!offline.ok) return offline;
         }
         return this.doDelete(viewer, botId);
-      })
+      }),
     );
   }
 
@@ -129,28 +176,42 @@ export class Lifecycle {
     if (!record) return { ok: false, reason: "假人不存在" };
     // 仓读不到时 takeAll 会读空仍销绑定 = 丢物；改期重试（区域记录已失的空引用不拦）
     if (!this.ops.deleteVaultSafe(botId))
-      return { ok: false, reason: "物品仓区块未加载，删除会丢失仓内物品，请稍后再试" };
+      return {
+        ok: false,
+        reason: "物品仓区块未加载，删除会丢失仓内物品，请稍后再试",
+      };
     // 仓内物品+经验交付操作者（takeAll 同时删绑定表——唯一槽位释放路径）；
     // 成功私信"回收自"明细，失败仅私信不阻断删除
     try {
-      const r = this.ops.deliverVaultToPlayer(viewer.key, botId, record.experience.totalXp);
+      const r = this.ops.deliverVaultToPlayer(
+        viewer.key,
+        botId,
+        record.experience.totalXp,
+      );
       const parts: string[] = [];
       if (r.items > 0) parts.push(`${r.items} 件物品`);
       if (r.overflow > 0) parts.push(`${r.overflow} 件溢出掉落`);
-      if (r.xp > 0) parts.push(`${r.xp} XP（Lv.${levelFromTotalXp(r.xp).level}）`);
-      if (parts.length > 0) this.ops.notifyPlayer(viewer.key, `§7回收自 §e${record.name}§7: ${parts.join("、")}`);
+      if (r.xp > 0)
+        parts.push(`${r.xp} XP（Lv.${levelFromTotalXp(r.xp).level}）`);
+      if (parts.length > 0)
+        this.ops.notifyPlayer(
+          viewer.key,
+          `§7回收自 §e${record.name}§7: ${parts.join("、")}`,
+        );
     } catch (e) {
       this.ops.notifyPlayer(
         viewer.key,
         `§c回收 ${record.name} 物品时出错: ${e instanceof Error ? e.message : String(e)}`,
-        "error"
+        "error",
       );
     }
     this.saveGate.deleteRecord(botId);
     this.saveGate.releaseName(record.name);
     this.ops.setVaultBlocked(botId, false); // 记录已删：清除本会话封锁残留
-    // 区域立即释放（删除是确定意图，不留宽限；共享辅助名由队列自管不在此列）
-    tickingAreas.release(singleChunkAreaName(botId), record.dimensionId);
+    // **删除即释放**：移除 ticking 实体、撤排队播种、删区、停泊并清除加载中心。
+    // 删除是确定意图，不留宽限——记录都已不在了，留着加载通道只会永久占一片无主区域
+    removeTickingOf(botId);
+    releaseChunkLoad(botId, chunkLoadOf(record));
     this.runtime.records.delete(botId);
     this.mailbox.forget(botId);
     console.warn(`[mockplayer3] 已删除 ${record.name}（操作者=${viewer.key}）`);
@@ -161,11 +222,23 @@ export class Lifecycle {
   // ─── 上线管线 ──
 
   /** 上线管线。systemFlow=系统代投：免主人权限门、配额按主人键判定 */
-  online(viewer: Viewer, botId: number, systemFlow = false): Promise<ActionResult> {
-    return this.settled(this.mailbox.post(botId, "online", () => this.doOnline(viewer, botId, systemFlow)));
+  online(
+    viewer: Viewer,
+    botId: number,
+    systemFlow = false,
+  ): Promise<ActionResult> {
+    return this.settled(
+      this.mailbox.post(botId, "online", () =>
+        this.doOnline(viewer, botId, systemFlow),
+      ),
+    );
   }
 
-  private async doOnline(viewer: Viewer, botId: number, systemFlow: boolean): Promise<ActionResult> {
+  private async doOnline(
+    viewer: Viewer,
+    botId: number,
+    systemFlow: boolean,
+  ): Promise<ActionResult> {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
     if (!systemFlow && !canManage(viewer, record, this.runtime.config)) {
@@ -178,19 +251,27 @@ export class Lifecycle {
       return { ok: false, reason: "上线/死亡处理进行中" };
     }
     const t = this.runtime.transitTo(botId, "online");
-    if (!t || t.noop) return { ok: false, reason: `当前状态不可上线（${state ?? "?"}）` };
+    if (!t || t.noop)
+      return { ok: false, reason: `当前状态不可上线（${state ?? "?"}）` };
     // 1. 在线配额
-    const quota = canGoOnline(viewer, this.runtime.onlineCountForOwner(viewer.key), this.runtime.config);
+    const quota = canGoOnline(
+      viewer,
+      this.runtime.onlineCountForOwner(viewer.key),
+      this.runtime.config,
+    );
     if (!quota.ok) {
       console.warn(`[mockplayer3] 上线失败 ${record.name}: ${quota.reason}`);
       return { ok: false, reason: quota.reason };
     }
 
     const session = this.runtime.newSession(botId); // SPAWNING，epoch=0
-    const areaDimId = record.dimensionId;
+    const areaDimId = record.position.dimensionId;
 
     // 2. 名字仲裁：清幽灵+等释放，必须在生成前完成
-    const arb = await this.spawner.arbitrateName(record.name, this.runtime.protectedEntityIds());
+    const arb = await this.spawner.arbitrateName(
+      record.name,
+      this.runtime.protectedEntityIds(),
+    );
     if (!arb.ok) {
       this.abortOnline(botId, session, arb.reason);
       return { ok: false, reason: arb.reason };
@@ -215,10 +296,10 @@ export class Lifecycle {
     const out = await this.spawner.spawn({
       botId,
       name: record.name,
-      position: record.home.position,
+      position: record.position,
       dimensionId: areaDimId,
-      yaw: record.home.yaw,
-      pitch: record.home.pitch,
+      yaw: record.bodyRotation.y,
+      pitch: record.headRotation.x,
       protectedEntityIds: this.runtime.protectedEntityIds(),
     });
     if (!out.ok) {
@@ -227,12 +308,29 @@ export class Lifecycle {
     }
     if (this.runtime.session(botId) !== session) {
       // 死亡接管：实体已归死亡管线，此处只让路不拆台
-      console.warn(`[mockplayer3] 上线让位 ${record.name}: 上线期间发生死亡，交由死亡管线`);
+      console.warn(
+        `[mockplayer3] 上线让位 ${record.name}: 上线期间发生死亡，交由死亡管线`,
+      );
       return { ok: false, reason: "上线期间发生死亡，交由死亡管线" };
     }
     // 6. 会话建立（entityId 登记 → RESTORING）
     session.entityId = out.entityId;
     this.runtime.transitTo(botId, "spawned");
+    // 6.5 加载通道：按档位设中心 / 播种 / 补 ticking
+    //     先于物品恢复——物品仓预热要读区块，而加载没建立时读块会命中未加载区块
+    // **在线标记先于 kick 置真**（参考 manager.js:1896-1899：先 online=true + save 再 kick）：
+    // 心跳/对账在 kick 之后的下一拍就可能读到该记录，标记滞后会让它按离线处理。
+    // 落盘仍等第 8 步 epoch 提交（SaveGate 在 epoch<1 时挡常规写）。
+    record.declaredOnline = true;
+    // **只发建立请求，不等**（参考语义）：`kickChunkLoad` 内部推迟一帧异步建立；
+    // ticking 由心跳对账补建——它与加载都依赖区块就绪，不该在上线关键路径上排队等
+    try {
+      kickChunkLoad(botId, chunkLoadOf(record));
+    } catch (e: any) {
+      console.warn(
+        `[mockplayer3] 上线加载通道建立失败 ${record.name}: ${e?.message ?? e}`,
+      );
+    }
     // 7. 物品恢复 + 指纹对账 + 状态回放
     const imp = this.ops.importItems(botId);
     if (!imp.ok) {
@@ -247,12 +345,11 @@ export class Lifecycle {
     this.ops.restoreExperience(botId, record.experience);
     this.ops.applyEffects(botId, record.effects);
     const rp = record.respawnPoint ?? {
-      position: record.home.position,
-      yaw: record.home.yaw,
-      pitch: record.home.pitch,
+      position: record.position,
+      yaw: record.bodyRotation.y,
+      pitch: record.headRotation.x,
       dimensionId: areaDimId,
     };
-    this.ops.setSpawnPoint(botId, rp.position, rp.dimensionId);
     this.ops.setSneaking(botId, record.switches.sneaking);
     // 8. epoch 提交（此后 SaveGate 放行常规写；声明在线与清死亡标注同笔落）
     session.epoch = 1;
@@ -265,30 +362,19 @@ export class Lifecycle {
     const attach = this.modes.attachAfterRestore(botId, clock.now());
     // 有界视线校正：生成窗引擎锁视角，settle 每 4t 拉回身体朝向，对准/超时/实体失效即止
     gaze.startSettle(botId);
-    this.events.emit("botOnline", { botId, name: record.name, ownerKey: record.ownerKey });
+    this.events.emit("botOnline", {
+      botId,
+      name: record.name,
+      ownerKey: record.ownerKey,
+    });
     if (!attach.ok)
       this.ops.notifyPlayer(
         viewer.key,
         `假人 ${record.name} 已上线，但模式恢复失败（${attach.reason}），已回到空闲`,
-        "warn"
+        "warn",
       );
-    // 10. 共享辅助常加载入队（非阻塞、用完即释、宝库模式豁免；半径取配置 auxTickingRadius，
-    // 0=关闭；位置取实体现点——读不到即跳过）
-    const auxRadius = this.runtime.config.auxTickingRadius;
-    if (record.workMode !== "vault" && auxRadius > 0) {
-      const live = this.ops.readPose(botId);
-      if (live)
-        enqueueAux({
-          botId,
-          botName: record.name,
-          ownerKey: record.ownerKey,
-          location: live.position,
-          dimensionId: live.dimensionId,
-          radius: auxRadius,
-        });
-    }
     console.warn(
-      `[mockplayer3] 上线完成 ${record.name}（维度=${areaDimId} 模式=${record.workMode} @ ${Math.floor(record.home.position.x)},${Math.floor(record.home.position.y)},${Math.floor(record.home.position.z)})`
+      `[mockplayer3] 上线完成 ${record.name}（维度=${areaDimId} 模式=${record.workMode} @ ${Math.floor(record.position.x)},${Math.floor(record.position.y)},${Math.floor(record.position.z)})`,
     );
     return { ok: true };
   }
@@ -296,7 +382,8 @@ export class Lifecycle {
   /** 上线管线是否仍持有裁决权（会话未被死亡/异常接管） */
   private pipelined(session: Session): boolean {
     return (
-      this.runtime.session(session.botId) === session && (session.state === "SPAWNING" || session.state === "RESTORING")
+      this.runtime.session(session.botId) === session &&
+      (session.state === "SPAWNING" || session.state === "RESTORING")
     );
   }
 
@@ -318,12 +405,26 @@ export class Lifecycle {
 
   // ─── 下线管线 ──
 
-  offline(botId: number, cause: OfflineCause = "command", notifyKey?: string): Promise<ActionResult> {
-    return this.settled(this.mailbox.post(botId, "offline", async () => await this.doOffline(botId, cause, notifyKey)));
+  offline(
+    botId: number,
+    cause: OfflineCause = "command",
+    notifyKey?: string,
+  ): Promise<ActionResult> {
+    return this.settled(
+      this.mailbox.post(
+        botId,
+        "offline",
+        async () => await this.doOffline(botId, cause, notifyKey),
+      ),
+    );
   }
 
   /** 下线核心（邮箱任务体串行执行；await 仅在下线保活申请一处；步骤序即注释序） */
-  private async doOffline(botId: number, cause: OfflineCause, notifyKey?: string): Promise<ActionResult> {
+  private async doOffline(
+    botId: number,
+    cause: OfflineCause,
+    notifyKey?: string,
+  ): Promise<ActionResult> {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
     const session = this.runtime.session(botId);
@@ -341,11 +442,17 @@ export class Lifecycle {
     // 必须先于物品导出，否则"导出后又搬进箱"会造成仓与箱各一份
     this.modes.stopCurrent(session, now);
     this.transfer.suspend(botId);
-    // 2. 导出"有什么存什么"（姿态→home、物品→仓、经验/效果→记录字段）
+    // 2. 导出"有什么存什么"（姿态→当前坐标与朝向、物品→仓、经验/效果→记录字段）
     const pose = this.ops.readPose(botId);
     if (pose) {
-      record.home = { position: pose.position, yaw: pose.yaw, pitch: pose.pitch };
-      record.dimensionId = pose.dimensionId;
+      // **位置只经位置事件写回**（单一写入口）：直接赋值会让「记录坐标 = 最后一次位置事件的终点」
+      // 这条不变式失效，也让订阅者拿不到这次位移
+      recordObservedMove(botId, {
+        ...pose.position,
+        dimensionId: pose.dimensionId,
+      });
+      record.bodyRotation = { y: pose.yaw };
+      record.headRotation = { x: pose.pitch, y: pose.yaw };
       record.switches.sneaking = pose.sneaking; // 下线回读实体潜行真值入库，声明位可能滞后
     }
     this.ops.exportItems(botId);
@@ -355,12 +462,11 @@ export class Lifecycle {
     const wasDying = session.state === "DYING";
     // 3. 关键点全量写——必须先于 disconnect（F-26 的时序封堵）
     this.saveGate.checkpoint(session, record, "offline");
-    // 4. 下线保活 + 宽限卸载（disconnect 前申请单区块保活，失败仍继续下线；宝库模式不参与常加载）
+    // 4. 下线释放：**先释放加载资源，再移除 ticking**（参考 manager.js:3472→3493）。
+    // 顺序反了会留下「ticking 没了但区还在」的一小段窗口；参考把释放放在最前
+    releaseChunkLoad(botId, chunkLoadOf(record));
+    removeTickingOf(botId);
     if (record.workMode !== "vault") {
-      const keep = await tickingAreas.ensureSingleChunk(botId, record.dimensionId, record.home.position);
-      if (!keep.ok) console.warn(`[mockplayer3] 下线前保活失败 ${record.name}: ${keep.reason}（仍继续下线）`);
-      tickingAreas.scheduleRelease(singleChunkAreaName(botId), record.dimensionId);
-      tickingAreas.scheduleRelease(singleChunkAreaName(botId), record.dimensionId, KEEPALIVE_FORCE_RELEASE_TICKS);
     }
     // 5. 销毁会话
     this.runtime.transitTo(botId, "offline");
@@ -377,8 +483,11 @@ export class Lifecycle {
     this.saveGate.saveRecord(record);
     // 7. 唯一 botOffline 通知
     this.events.emit("botOffline", { botId, name: record.name, cause });
-    if (notifyKey) this.ops.notifyPlayer(notifyKey, `假人 ${record.name} 已下线`);
-    console.warn(`[mockplayer3] 下线完成 ${record.name}（原因=${cause}${wasDying ? "，死亡定档" : ""}）`);
+    if (notifyKey)
+      this.ops.notifyPlayer(notifyKey, `假人 ${record.name} 已下线`);
+    console.warn(
+      `[mockplayer3] 下线完成 ${record.name}（原因=${cause}${wasDying ? "，死亡定档" : ""}）`,
+    );
     this.offlineInFlight.delete(botId);
     return { ok: true };
   }
@@ -388,9 +497,11 @@ export class Lifecycle {
     return this.settled(
       this.mailbox.post(botId, "reconnect", async () => {
         await this.doOffline(botId, "reconnect", viewer.key);
-        await new Promise<void>((resolve) => clock.after(RECONNECT_DELAY_TICKS, () => resolve()));
+        await new Promise<void>((resolve) =>
+          clock.after(RECONNECT_DELAY_TICKS, () => resolve()),
+        );
         return await this.doOnline(viewer, botId, false);
-      })
+      }),
     );
   }
 
@@ -407,7 +518,9 @@ export class Lifecycle {
     const viewer: Viewer = { key, isOp: entityGateway.realPlayerIsOp(key) };
     void this.mailbox.post(botId, "reconnect", async () => {
       await this.doOffline(botId, "reconnect");
-      await new Promise<void>((resolve) => clock.after(RECONNECT_DELAY_TICKS, () => resolve()));
+      await new Promise<void>((resolve) =>
+        clock.after(RECONNECT_DELAY_TICKS, () => resolve()),
+      );
       await this.doOnline(viewer, botId, true);
     });
   }
@@ -417,46 +530,87 @@ export class Lifecycle {
   handleDeath(entityId: string, entityName: string): void {
     // 实体 id 优先（会话登记），名字兜底（管线尚未写 entityId 时死亡）；
     // 真人死亡/无会话幽灵由 session/record 守卫排除
-    const botId = this.runtime.sessionByEntityId(entityId)?.botId ?? this.runtime.findBotIdByName(entityName);
+    const botId =
+      this.runtime.sessionByEntityId(entityId)?.botId ??
+      this.runtime.findBotIdByName(entityName);
     if (botId === undefined) return;
     const session = this.runtime.session(botId);
     const record = this.runtime.record(botId);
     if (!session || !record) return;
 
     const now = clock.now();
-    console.warn(`[mockplayer3] 死亡 ${record.name}（自动重生=${record.switches.autoRespawn ? "开" : "关"}）`);
+    console.warn(
+      `[mockplayer3] 死亡 ${record.name}（自动重生=${record.switches.autoRespawn ? "开" : "关"}）`,
+    );
     this.modes.stopCurrent(session, now);
     this.runtime.transitTo(botId, "death"); // → DYING
     // 窗口内快照：有什么存什么（F-27；death 通道 epoch<1 亦放行）
     this.ops.exportItems(botId, entityId);
     const pose = this.ops.readPose(botId, entityId);
     if (pose) {
-      // 死亡窗口读到的旋转是引擎垂死值（逐 tick 锁回）：只取位置/维度，yaw/pitch 保留冻结快照
-      record.home = { position: pose.position, yaw: record.home.yaw, pitch: record.home.pitch };
-      record.dimensionId = pose.dimensionId;
+      // **死亡点单独记录**：当前坐标与重生点都不被此记录改动
+      record.deathPoint = { ...pose.position, dimensionId: pose.dimensionId };
+      // 当前坐标同样只经位置事件写回；死亡窗口读到的旋转是引擎垂死值（逐 tick 锁回），
+      // 因此只取位置/维度，朝向保留冻结快照
+      recordObservedMove(botId, record.deathPoint);
     }
+    // **死亡必须解体 ticking**：尸体不再移动，ticking 停在死亡点即满足「加载死亡点」。
+    // MUST NOT 用移除——移除会让死亡点失去加载
+    dismountTickingOf(botId);
     const exp = this.ops.captureExperience(botId, entityId);
     if (exp) record.experience = exp;
     record.effects = this.ops.captureEffects(botId, entityId);
     this.saveGate.checkpoint(session, record, "death");
     entityGateway.invalidate(botId);
-    this.events.emit("botDeath", { botId, name: record.name, autoRespawn: record.switches.autoRespawn });
+    this.events.emit("botDeath", {
+      botId,
+      name: record.name,
+      autoRespawn: record.switches.autoRespawn,
+    });
 
     if (record.switches.autoRespawn) {
+      // **重生窗口**：复活落点由引擎当前加载中心决定，必须在调用重生之前、同一刻内切换。
+      // 跨区块才切；同区块不切；none 档不切（设置加载中心本身就是弱加载原语）
+      switchAnchorForRespawn(
+        botId,
+        chunkLoadOf(record),
+        record.deathPoint,
+        record.respawnPoint,
+      );
       const r = this.ops.respawn(botId, entityId); // 窗口内唯一合法调用点
       if (r.ok) {
+        // **标签必须在 respawn 成功后立刻补齐**（参考 manager.js:3847-3860）：
+        // 放到 20 刻尾段会让窗口内实体缺标签，期间按标签查找的路径全都看不到它
+        try {
+          this.ops.applyTags(botId, record.tags);
+        } catch (e: unknown) {
+          console.warn(
+            `[mockplayer3] 重生后标签自检失败 ${record.name}: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          );
+        }
         this.runtime.transitTo(botId, "respawn"); // DYING → RESTORING（冻结）
         clock.after(RESPAWN_TAIL_TICKS, () => this.respawnTail(botId));
         return;
       }
       // 引擎拒绝重生 → 播报"自动重生失败"，再走离线死亡兜底
       console.warn(`[mockplayer3] 自动重生被拒 ${record.name}: ${r.reason}`);
-      this.events.emit("botRespawnFailed", { botId, name: record.name, stage: "reject", reason: r.reason });
+      this.events.emit("botRespawnFailed", {
+        botId,
+        name: record.name,
+        stage: "reject",
+        reason: r.reason,
+      });
     }
     this.finalizeDeathOffline(botId, session, record);
   }
 
-  private finalizeDeathOffline(botId: number, session: Session, record: BotRecord): void {
+  private finalizeDeathOffline(
+    botId: number,
+    session: Session,
+    record: BotRecord,
+  ): void {
     record.deathMark = true;
     record.declaredOnline = false;
     record.resumeOnRestart = true; // 死亡不是玩家意愿：重启后照常恢复
@@ -466,10 +620,15 @@ export class Lifecycle {
     this.ops.setVaultBlocked(botId, false); // 会话已拆：封锁随会话结束
     this.mailbox.forget(botId);
     this.ops.disconnect(botId, session.entityId ?? undefined);
-    tickingAreas.scheduleRelease(singleChunkAreaName(botId), record.dimensionId);
-    tickingAreas.scheduleRelease(singleChunkAreaName(botId), record.dimensionId, KEEPALIVE_FORCE_RELEASE_TICKS);
+    // **转离线必须移除 ticking 并释放加载**：否则它会永久停在死亡点继续加载一片无主区块
+    removeTickingOf(botId);
+    releaseChunkLoad(botId, chunkLoadOf(record));
     this.saveGate.saveRecord(record);
-    this.events.emit("botOffline", { botId, name: record.name, cause: "death" });
+    this.events.emit("botOffline", {
+      botId,
+      name: record.name,
+      cause: "death",
+    });
   }
 
   /** 自动重生的后半段：RESTORING 冻结已持续到此刻；不重新导入物品 */
@@ -479,7 +638,9 @@ export class Lifecycle {
     if (!session || !record || session.state !== "RESTORING") return;
     if (!this.ops.isPresent(botId, session.entityId ?? undefined)) {
       // 复活后半段实体已失效 → 播报后走死亡离线兜底
-      console.warn(`[mockplayer3] 自动重生失败 ${record.name}（尾段）: 实体失效（重生窗口后消失）`);
+      console.warn(
+        `[mockplayer3] 自动重生失败 ${record.name}（尾段）: 实体失效（重生窗口后消失）`,
+      );
       this.events.emit("botRespawnFailed", {
         botId,
         name: record.name,
@@ -489,19 +650,24 @@ export class Lifecycle {
       this.finalizeDeathOffline(botId, session, record);
       return;
     }
-    const rp = record.respawnPoint ?? {
-      position: record.home.position,
-      yaw: record.home.yaw,
-      pitch: record.home.pitch,
-      dimensionId: record.dimensionId,
-    };
+    const rp = record.respawnPoint;
     // 身体朝向经 teleport rotation 设置（F-01；注视是租约不在此恢复）
-    this.ops.teleportTo(botId, rp.position, rp.dimensionId, rp.yaw, rp.pitch, session.entityId ?? undefined);
-    this.ops.applyTags(botId, record.tags);
+    // **重生归位要走三步**：合体状态下直接传送会被引擎拒绝；同区块则退化为一次普通传送
+    // **重生归位走唯一入口**：成功即由位置事件重设加载点并按需重播种
+    const moved = moveBot(botId, rp);
+    if (!moved.ok)
+      console.warn(
+        `[mockplayer3] 重生归位传送失败 ${record.name}: ${moved.reason}`,
+      );
+    else if (moved.deferred)
+      console.info(`[mockplayer3] 重生归位已推迟 ${record.name}`);
+    // 标签已在重生成功那一刻补齐（参考顺序），这里只补潜行
     this.ops.setSneaking(botId, record.switches.sneaking);
     gaze.startSettle(botId); // teleport 定型身体朝向后校正视线
     this.runtime.transitTo(botId, "restored"); // RESTORING → ACTIVE
-    console.warn(`[mockplayer3] 自动重生完成 ${record.name}（模式=${record.workMode}）`);
+    console.warn(
+      `[mockplayer3] 自动重生完成 ${record.name}（模式=${record.workMode}）`,
+    );
     this.events.emit("botRespawn", { botId, name: record.name });
     const attach = this.modes.attachAfterRestore(botId, clock.now());
     // 复活后重新挂载能力失败同样记日志（前置条件在 start 里判，不合格即落空闲）；
@@ -510,13 +676,17 @@ export class Lifecycle {
       this.ops.notifyPlayer(
         record.ownerKey,
         `假人 ${record.name} 已重生，但模式恢复失败（${attach.reason}），已回到空闲`,
-        "warn"
+        "warn",
       );
   }
 
   // ─── 世界事件对账（事件只报告，管线只在此被确认/纠正） ──
 
-  handleSpawn(entityId: string, playerName: string, initialSpawn: boolean): void {
+  handleSpawn(
+    entityId: string,
+    playerName: string,
+    initialSpawn: boolean,
+  ): void {
     const botId = this.runtime.findBotIdByName(playerName);
     if (botId === undefined) return; // 名字无档：非我方命名空间（桥已滤未标记实体）
     const session = this.runtime.session(botId);
@@ -533,14 +703,17 @@ export class Lifecycle {
 
   handleLeave(playerName: string, playerId: string): void {
     // 名字失配（改名竞态等）按实体 id 找回会话
-    const botId = this.runtime.findBotIdByName(playerName) ?? this.runtime.sessionByEntityId(playerId)?.botId;
+    const botId =
+      this.runtime.findBotIdByName(playerName) ??
+      this.runtime.sessionByEntityId(playerId)?.botId;
     if (botId === undefined) {
       // 真人离开：主人下线联动（记录开关 ∨ 全局默认，名下在线假人逐个下线）
       const key = playerKey(playerName);
       const cfg = this.runtime.config;
       for (const r of this.runtime.records.values()) {
         if (r.ownerKey !== key) continue;
-        if (!(r.switches.ownerDownOffline || cfg.ownerDownOfflineDefault)) continue;
+        if (!(r.switches.ownerDownOffline || cfg.ownerDownOfflineDefault))
+          continue;
         if (!this.runtime.session(r.botId)) continue;
         void this.offline(r.botId, "ownerLeave");
       }
@@ -551,18 +724,26 @@ export class Lifecycle {
     if (!session) return; // 下线后的迟到事件
     // 旧实体回声过滤：离开事件的实体不是当前会话实体 = 重连期间旧实体的迟到回声，绝不下线新实体
     if (session.entityId && playerId !== session.entityId) return;
+
+    // **生成完成前收到的离场 = 旧实体回声**：/reload 后旧躯体被移除，引擎会为它发
+    // 一条 playerLeave，而此刻 `session.entityId` 还没登记（spawn 未完成）。
+    // 不忽略它就会把正在进行的上线管线撤销（实机：「上线在途离场 / 被更高优先级
+    // 事件接管」，随后自动上线被跳过，假人永久离线）
+    if (session.epoch < 1 && !session.entityId) {
+      console.info(
+        `[mockplayer3] 忽略上线在途的旧实体离场回声 ${playerName}（${playerId.slice(0, 8)}）`,
+      );
+      return;
+    }
+
     if (session.epoch < 1) {
       // 上线在途异常跌落：撤销管线（epoch 守卫已挡住一切物品写，无需快照）
       const record = this.runtime.record(botId);
-      console.warn(`[mockplayer3] 上线在途离场 ${record?.name ?? playerName}（撤销管线，异常跌落定档离线）`);
+      console.warn(
+        `[mockplayer3] 上线在途离场 ${record?.name ?? playerName}（撤销管线，异常跌落定档离线）`,
+      );
       this.modes.stopCurrent(session, clock.now());
       this.ops.disconnect(botId);
-      tickingAreas.scheduleRelease(singleChunkAreaName(botId), record?.dimensionId ?? "minecraft:overworld");
-      tickingAreas.scheduleRelease(
-        singleChunkAreaName(botId),
-        record?.dimensionId ?? "minecraft:overworld",
-        KEEPALIVE_FORCE_RELEASE_TICKS
-      );
       this.runtime.transitTo(botId, "abortSpawn");
       this.runtime.destroySession(botId);
       this.saveGate.forgetSession(botId);
@@ -572,7 +753,11 @@ export class Lifecycle {
         record.resumeOnRestart = true; // 玩家退出游戏≠主动下线：重进照常恢复
         this.saveGate.saveRecord(record);
       }
-      this.events.emit("botOffline", { botId, name: record?.name ?? playerName, cause: "abnormal" });
+      this.events.emit("botOffline", {
+        botId,
+        name: record?.name ?? playerName,
+        cause: "abnormal",
+      });
       return;
     }
     // 在线异常离场 = 按正常下线管线走（有什么存什么）
@@ -595,28 +780,35 @@ export class Lifecycle {
     const record = this.runtime.record(botId);
     if (!session || !record) return { ok: true }; // 已离线/删除：启动对账兜底
     if (session.epoch < 1) return { ok: true }; // 上线在途：其步骤 7 正在恢复
-    if (session.state !== "ACTIVE" && session.state !== "WORKING") return { ok: true }; // 死亡/离线程自行裁决
+    if (session.state !== "ACTIVE" && session.state !== "WORKING")
+      return { ok: true }; // 死亡/离线程自行裁决
     const bot = entityGateway.resolveBot(botId);
     if (!bot) return { ok: true }; // 实体未就位：生成/对账链兜底
-    if (session.entityId && session.entityId !== bot.id) projectileTracker.trackOffline(session.entityId);
+    if (session.entityId && session.entityId !== bot.id)
+      projectileTracker.trackOffline(session.entityId);
     session.entityId = bot.id; // 旧 id 不清——leave 回声过滤会挡新实体的离开事件
     projectileTracker.trackOnline(bot.id, record.name);
     // 新躯体的背包状态未知：先封仓写回，导入成功前任何导出都可能把空背包盖进旧仓
     this.ops.setVaultBlocked(botId, true);
     const gate = await this.ops.prepareVault(botId);
     // 等待期间被死亡/下线/删除接管：让位（封锁随会话销毁解除）
-    if (this.runtime.session(botId) !== session || (session.state !== "ACTIVE" && session.state !== "WORKING"))
+    if (
+      this.runtime.session(botId) !== session ||
+      (session.state !== "ACTIVE" && session.state !== "WORKING")
+    )
       return { ok: true };
     if (!entityGateway.resolveBot(botId)) return { ok: true };
     const imp = gate.ok ? this.ops.importItems(botId) : gate;
     if (!imp.ok) {
       // fail-closed：不留在线的空壳（否则后续下线/死亡导出会覆盖仓）——直接下线待重试
-      console.warn(`[mockplayer3] 重连恢复物品失败 ${record.name}: ${imp.reason}（已保护性下线）`);
+      console.warn(
+        `[mockplayer3] 重连恢复物品失败 ${record.name}: ${imp.reason}（已保护性下线）`,
+      );
       if (record.ownerKey)
         this.ops.notifyPlayer(
           record.ownerKey,
           `假人 ${record.name} 重连后物品仓恢复失败：${imp.reason}；已保护性下线，请稍后重新上线`,
-          "warn"
+          "warn",
         );
       await this.doOffline(botId, "abnormal");
       return { ok: false, reason: imp.reason };
@@ -625,15 +817,19 @@ export class Lifecycle {
     this.ops.restoreExperience(botId, record.experience);
     this.ops.applyEffects(botId, record.effects);
     this.ops.setSneaking(botId, record.switches.sneaking);
-    const rp = record.respawnPoint ?? {
-      position: record.home.position,
-      yaw: record.home.yaw,
-      pitch: record.home.pitch,
-      dimensionId: record.dimensionId,
-    };
-    this.ops.setSpawnPoint(botId, rp.position, rp.dimensionId);
+    const rp = record.respawnPoint;
     gaze.startSettle(botId); // 实体替换=生成类节点，有界视线校正同款
-    console.warn(`[mockplayer3] 引擎自发重连已恢复 ${record.name}（模式=${record.workMode}）`);
+    console.warn(
+      `[mockplayer3] 引擎自发重连已恢复 ${record.name}（模式=${record.workMode}）`,
+    );
+
+    // **重连必须重建加载通道**：引擎重生点不持久（P1），新躯体的锚点是空的。
+    // 不重建会让档位显示 ticking、实际永远没有 TK，而且不产生任何报错
+    const channel = await ensureChannel(botId);
+    if (channel.rebuilt)
+      console.info(
+        `[mockplayer3] 重连后重建加载通道 ${record.name}：${channel.reason}`,
+      );
     return { ok: true };
   }
 
@@ -656,7 +852,8 @@ export class Lifecycle {
       if (!this.runtime.records.has(botId)) this.saveGate.releaseName(name);
     }
     for (const r of this.runtime.records.values()) {
-      if (index.get(r.name) !== r.botId) this.saveGate.claimName(r.name, r.botId);
+      if (index.get(r.name) !== r.botId)
+        this.saveGate.claimName(r.name, r.botId);
     }
     for (const botId of this.saveGate.listBindingBotIds()) {
       if (!this.runtime.records.has(botId)) this.saveGate.deleteBinding(botId);
@@ -670,11 +867,16 @@ export class Lifecycle {
     // 谁该在重启后自动回到线上：只有 resumeOnRestart=true 的假人——
     // 即"因重启 / 玩家退出游戏 / 死亡"等非人为原因掉线的。
     // 玩家自己主动下线的（resumeOnRestart=false）必须保持离线，不能替他拉回来。
-    const resumeIds = records.filter((r) => r.resumeOnRestart).map((r) => r.botId);
+    const resumeIds = records
+      .filter((r) => r.resumeOnRestart)
+      .map((r) => r.botId);
     for (const v of reconcileStartup(claims)) {
       const r = this.runtime.record(v.botId);
       if (!r) continue;
-      if (r.declaredOnline !== v.declaredOnline || r.deathMark !== v.deathMark) {
+      if (
+        r.declaredOnline !== v.declaredOnline ||
+        r.deathMark !== v.deathMark
+      ) {
         r.declaredOnline = v.declaredOnline;
         r.deathMark = v.deathMark;
         this.saveGate.saveRecord(r);
@@ -682,12 +884,18 @@ export class Lifecycle {
     }
     const declared = claims.filter((c) => c.declaredOnline).length;
     console.warn(
-      `[mockplayer3] 启动对账：记录 ${claims.length}，残留在线声明 ${declared}（死亡标注 ${claims.filter((c) => c.deathMark).length}）全部归一为离线`
+      `[mockplayer3] 启动对账：记录 ${claims.length}，残留在线声明 ${declared}（死亡标注 ${claims.filter((c) => c.deathMark).length}）全部归一为离线`,
     );
     // 重启后自动上线（上游 v3 移除了该功能，按维护者要求加回）：延后一拍等世界/装置就绪，
     // 逐个走系统流程（跳过权限校验，配额照旧生效），失败只留日志、不阻塞别的假人。
+    // **立即开始，不设全局延迟**（参考做法）：重建任务的第一批同步提交，
+    // 后续由各自流程内部的 `waitForChunk` 等待区块就绪，而不是让所有人一起等。
+    // **按参考队列 `submitBatch` 的节奏重建**：首批立即提交
+    // （`core/queue.js:459` batchIndex === 0 直接提交），之后每批间隔
+    // `DEFAULT_BATCH_GAP_TICKS = 40` 刻（`core/queue.js:40`），批大小 16（:37）。
+    // 既不是「全局等 40 刻」，也不是「全部立刻一起上」。
     if (this.runtime.config.autoOnlineOnRestart) {
-      system.runTimeout(() => this.autoOnlineAll(resumeIds), AUTO_ONLINE_DELAY_TICKS);
+      void this.autoOnlineInBatches(resumeIds);
     }
   }
 
@@ -701,32 +909,65 @@ export class Lifecycle {
    */
   private reportRecordMigration(report: RecordLoadReport): void {
     const { migrated, failed, tooNew, backupFailed } = report;
-    if (migrated.length === 0 && failed.length === 0 && tooNew.length === 0 && backupFailed.length === 0) return;
+    if (
+      migrated.length === 0 &&
+      failed.length === 0 &&
+      tooNew.length === 0 &&
+      backupFailed.length === 0
+    )
+      return;
 
     console.warn(
-      `[mockplayer3] 记录迁移：迁入 ${migrated.length} / 失败 ${failed.length} / 过新跳过 ${tooNew.length} / 备份失败 ${backupFailed.length}`
+      `[mockplayer3] 记录迁移：迁入 ${migrated.length} / 失败 ${failed.length} / 过新跳过 ${tooNew.length} / 备份失败 ${backupFailed.length}`,
     );
 
-    for (const m of migrated) console.warn(`[mockplayer3] 记录迁移：bot#${m.botId} v${m.from} → v${CURRENT_RECORD_VERSION}`);
-    for (const f of failed) console.error(`[mockplayer3] 记录迁移失败 bot#${f.botId}：${f.reason}（原文保留）`);
-    for (const n of tooNew) console.warn(`[mockplayer3] 记录版本过新 bot#${n.botId}：v${n.version}（原文保留，未改写）`);
-    for (const b of backupFailed) console.warn(`[mockplayer3] 记录迁移备份失败 bot#${b.botId}：${b.reason}`);
+    for (const m of migrated)
+      console.warn(
+        `[mockplayer3] 记录迁移：bot#${m.botId} v${m.from} → v${CURRENT_RECORD_VERSION}`,
+      );
+    for (const f of failed)
+      console.error(
+        `[mockplayer3] 记录迁移失败 bot#${f.botId}：${f.reason}（原文保留）`,
+      );
+    for (const n of tooNew)
+      console.warn(
+        `[mockplayer3] 记录版本过新 bot#${n.botId}：v${n.version}（原文保留，未改写）`,
+      );
+    for (const b of backupFailed)
+      console.warn(
+        `[mockplayer3] 记录迁移备份失败 bot#${b.botId}：${b.reason}`,
+      );
   }
 
   /**
    * 把「上次退出时还在线」的假人拉回线上（重启自动上线用；逐个独立，互不影响）。
    * @param resumeIds - 允许自动上线的假人 id 名单；玩家手动下线的假人不在名单里
    */
-  private autoOnlineAll(resumeIds: readonly number[]): void {
+  private async autoOnlineAll(resumeIds: readonly number[]): Promise<void> {
     const viewer: Viewer = { key: "system", isOp: true };
     for (const botId of resumeIds) {
       const r = this.runtime.record(botId);
       if (!r || this.runtime.session(botId)) continue;
-      void this.online(viewer, botId, true).then((res) => {
-        if (res.ok) console.warn(`[mockplayer3] 重启自动上线：${r.name}`);
-        else if (res.reason !== "上线/死亡处理进行中")
-          console.warn(`[mockplayer3] 重启自动上线跳过 ${r.name}：${res.reason}`);
-      });
+      const res = await this.online(viewer, botId, true);
+      if (res.ok) console.warn(`[mockplayer3] 重启自动上线：${r.name}`);
+      else if (res.reason !== "上线/死亡处理进行中")
+        console.warn(`[mockplayer3] 重启自动上线跳过 ${r.name}：${res.reason}`);
+    }
+  }
+
+  /**
+   * 重启重建的批量节奏，逐字对齐参考的 `queue.submitBatch`：
+   * 批大小 `DEFAULT_BATCH_SIZE = 16`、批间隔 `DEFAULT_BATCH_GAP_TICKS = 40`，
+   * **首批立即**、后续批次延迟提交；参考队列并发度为 1，这里用 await 串行等价。
+   */
+  private async autoOnlineInBatches(
+    resumeIds: readonly number[],
+  ): Promise<void> {
+    const BATCH_SIZE = 16;
+    const BATCH_GAP_TICKS = 40;
+    for (let index = 0; index < resumeIds.length; index += BATCH_SIZE) {
+      if (index > 0) await system.waitTicks(BATCH_GAP_TICKS);
+      await this.autoOnlineAll(resumeIds.slice(index, index + BATCH_SIZE));
     }
   }
 
@@ -753,21 +994,31 @@ export class Lifecycle {
   rename(viewer: Viewer, botId: number, rawName: string): ActionResult {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
-    if (!canManage(viewer, record, this.runtime.config)) return { ok: false, reason: "只有主人或管理员可修改该假人" };
+    if (!canManage(viewer, record, this.runtime.config))
+      return { ok: false, reason: "只有主人或管理员可修改该假人" };
     const newName = normalizeBotName(rawName);
     if (newName === record.name) return { ok: true, botId, name: record.name };
     const nameError = validateBotName(newName);
     if (nameError) return { ok: false, reason: nameError };
-    if (this.runtime.findBotIdByName(newName) !== undefined) return { ok: false, reason: `假人 ${newName} 已存在` };
+    if (this.runtime.findBotIdByName(newName) !== undefined)
+      return { ok: false, reason: `假人 ${newName} 已存在` };
     const protectedIds = this.runtime.protectedEntityIds();
     const raw = rawName.trim();
-    if (raw !== newName && this.ops.inspectNameUsage(raw, protectedIds).real > 0) {
+    if (
+      raw !== newName &&
+      this.ops.inspectNameUsage(raw, protectedIds).real > 0
+    ) {
       return { ok: false, reason: `名字 ${raw} 与真实玩家相同，请更换名字` };
     }
     const usage = this.ops.inspectNameUsage(newName, protectedIds);
-    if (usage.real + usage.ghosts > 0) return { ok: false, reason: `世界中已存在同名玩家实体 ${newName}，请更换名字` };
+    if (usage.real + usage.ghosts > 0)
+      return {
+        ok: false,
+        reason: `世界中已存在同名玩家实体 ${newName}，请更换名字`,
+      };
     const state = this.runtime.stateOf(botId);
-    if (state && stateFlags(state).online) return { ok: false, reason: "请先将假人下线后再改名" };
+    if (state && stateFlags(state).online)
+      return { ok: false, reason: "请先将假人下线后再改名" };
 
     const oldName = record.name;
     this.saveGate.releaseName(oldName);
@@ -783,21 +1034,35 @@ export class Lifecycle {
   }
 
   /** 跟随关系持久化（Follow 能力启动前提 record.followTarget——命令/UI 共用缝） */
-  setFollowTarget(viewer: Viewer, botId: number, targetKey: string | null): ActionResult {
+  setFollowTarget(
+    viewer: Viewer,
+    botId: number,
+    targetKey: string | null,
+  ): ActionResult {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
-    if (!canManage(viewer, record, this.runtime.config)) return { ok: false, reason: "只有主人或管理员可修改该假人" };
+    if (!canManage(viewer, record, this.runtime.config))
+      return { ok: false, reason: "只有主人或管理员可修改该假人" };
     record.followTarget = targetKey;
-    return this.saveGate.saveRecord(record) ? { ok: true } : { ok: false, reason: "保存失败" };
+    return this.saveGate.saveRecord(record)
+      ? { ok: true }
+      : { ok: false, reason: "保存失败" };
   }
 
   // ─── 工作箱（面板经此三法读写注册表与绑定；持久化在 engine WorkChests） ──
 
   /** 开面板前置探查：点击格为普通箱子时返回箱 id/归一原点与已登记名称，否则 null */
-  workChestPeek(dimId: string, loc: Vec3): { chestId: string; origin: Vec3; name: string } | null {
+  workChestPeek(
+    dimId: string,
+    loc: Vec3,
+  ): { chestId: string; origin: Vec3; name: string } | null {
     const probe = probeWorkChest(dimId, loc);
     if (probe.status !== "ok") return null;
-    return { chestId: probe.chestId, origin: probe.origin, name: workChests.get(probe.chestId)?.name ?? "" };
+    return {
+      chestId: probe.chestId,
+      origin: probe.origin,
+      name: workChests.get(probe.chestId)?.name ?? "",
+    };
   }
 
   /** 绑定箱显示名（面板渲染绑定状态用）；未绑定或注册表无条目返回空串 */
@@ -814,8 +1079,14 @@ export class Lifecycle {
     dimId: string,
     clicked: Vec3,
     rawName: string,
-    choices: readonly { botId: number; on: boolean }[]
-  ): { ok: boolean; reason?: string; bound: string[]; unbound: string[]; denied: string[] } {
+    choices: readonly { botId: number; on: boolean }[],
+  ): {
+    ok: boolean;
+    reason?: string;
+    bound: string[];
+    unbound: string[];
+    denied: string[];
+  } {
     const out = {
       ok: false,
       reason: "" as string | undefined,
@@ -834,7 +1105,12 @@ export class Lifecycle {
     }
     const name = normalizeChestName(rawName);
     const prev = workChests.get(probe.chestId);
-    workChests.upsert({ id: probe.chestId, dimId, origin: probe.origin, name: name || prev?.name || "" });
+    workChests.upsert({
+      id: probe.chestId,
+      dimId,
+      origin: probe.origin,
+      name: name || prev?.name || "",
+    });
     for (const c of choices) {
       const record = this.runtime.record(c.botId);
       if (!record) continue;
@@ -842,7 +1118,11 @@ export class Lifecycle {
         out.denied.push(record.name);
         continue;
       }
-      const next = c.on ? probe.chestId : record.workChestId === probe.chestId ? null : record.workChestId;
+      const next = c.on
+        ? probe.chestId
+        : record.workChestId === probe.chestId
+          ? null
+          : record.workChestId;
       if (next === record.workChestId) continue;
       const before = record.workChestId;
       record.workChestId = next;
@@ -857,27 +1137,24 @@ export class Lifecycle {
     return out;
   }
 
-  /** 重生点设为操作者位置：只更新位置、保留原朝向；实体侧 setSpawnPoint best-effort，失败不打扰玩家 */
+  /**
+   * 重生点设为操作者位置。
+   *
+   * **只改记录，不碰引擎加载中心**：引擎重生点已降级为纯加载中心（恒等于当前位置），
+   * 重生落点由本槽位唯一决定，并由重生后的显式传送实现。这正是「重设重生点不得搬动
+   * 加载区」那条要求的落点。
+   */
   setRespawnHere(viewer: Viewer, botId: number): ActionResult {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
-    if (!canManage(viewer, record, this.runtime.config)) return { ok: false, reason: "只有主人或管理员可修改该假人" };
+    if (!canManage(viewer, record, this.runtime.config))
+      return { ok: false, reason: "只有主人或管理员可修改该假人" };
     const probe = this.ops.playerProbe(viewer.key);
     if (!probe) return { ok: false, reason: "无法读取操作者位置" };
-    const prev = record.respawnPoint ?? {
-      position: record.home.position,
-      yaw: record.home.yaw,
-      pitch: record.home.pitch,
-      dimensionId: record.dimensionId,
-    };
-    record.respawnPoint = {
-      position: probe.location,
-      yaw: prev.yaw,
-      pitch: prev.pitch,
-      dimensionId: probe.dimensionId,
-    };
-    if (!this.saveGate.saveRecord(record)) return { ok: false, reason: "保存失败" };
-    if (this.runtime.session(botId)) this.ops.setSpawnPoint(botId, probe.location, probe.dimensionId);
+    // 重生点只被显式设定改变：这里只换位置与维度，朝向仍取记录里的身体/头部朝向
+    record.respawnPoint = { ...probe.location, dimensionId: probe.dimensionId };
+    if (!this.saveGate.saveRecord(record))
+      return { ok: false, reason: "保存失败" };
     return { ok: true };
   }
 
@@ -887,11 +1164,18 @@ export class Lifecycle {
    * 记录经验仅在勾选回收经验时归零，部分回收不动经验。
    * 执行时操作者必须在线（交付对象）：排队期间掉线的意图直接改期，杜绝"已摘除却无人可交付"。
    */
-  reclaim(viewer: Viewer, botId: number, sel?: ReclaimSelection): Promise<ReclaimOutcome> {
+  reclaim(
+    viewer: Viewer,
+    botId: number,
+    sel?: ReclaimSelection,
+  ): Promise<ReclaimOutcome> {
     const record = this.runtime.record(botId);
     if (!record) return Promise.resolve({ ok: false, reason: "假人不存在" });
     if (!canManage(viewer, record, this.runtime.config)) {
-      return Promise.resolve({ ok: false, reason: "只有主人或管理员可回收该假人" });
+      return Promise.resolve({
+        ok: false,
+        reason: "只有主人或管理员可回收该假人",
+      });
     }
     return this.mailbox
       .post(botId, "reclaim", async (): Promise<ReclaimOutcome> => {
@@ -901,10 +1185,14 @@ export class Lifecycle {
         const rec = this.runtime.record(botId);
         if (!rec) return { ok: false, reason: "假人不存在" };
         const st = this.runtime.stateOf(botId);
-        const live = st !== null && stateFlags(st).online && !stateFlags(st).death;
+        const live =
+          st !== null && stateFlags(st).online && !stateFlags(st).death;
         // 仓不可信时离线回收直接改期——读旧仓态交付+写回失败=同物双发
         if (!live && !this.ops.vaultReadable(botId)) {
-          return { ok: false, reason: "物品仓区块未加载（世界尚未就绪），请稍后再回收" };
+          return {
+            ok: false,
+            reason: "物品仓区块未加载（世界尚未就绪），请稍后再回收",
+          };
         }
         const counts = live
           ? this.ops.reclaimFromEntity(viewer.key, botId, sel)
@@ -924,8 +1212,10 @@ export class Lifecycle {
   recover(viewer: Viewer, botId: number): ActionResult {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
-    if (!canManage(viewer, record, this.runtime.config)) return { ok: false, reason: "只有主人或管理员可修改该假人" };
-    if (!this.runtime.session(botId)) return { ok: false, reason: `假人 ${record.name} 不在线，请先上线` };
+    if (!canManage(viewer, record, this.runtime.config))
+      return { ok: false, reason: "只有主人或管理员可修改该假人" };
+    if (!this.runtime.session(botId))
+      return { ok: false, reason: `假人 ${record.name} 不在线，请先上线` };
     const imp = this.ops.importItems(botId);
     if (!imp.ok) return { ok: false, reason: imp.reason };
     this.ops.restoreExperience(botId, record.experience);
@@ -935,24 +1225,123 @@ export class Lifecycle {
   // ─── 结构直写设置（轻操作；均走 SaveGate.saveRecord） ──
 
   /** 记录级开关（sneaking 同步即时施加实体；autoRespawn/ownerDownOffline 纯记录） */
-  setSwitch(botId: number, name: keyof BotSwitches, value: boolean): ActionResult {
+  setSwitch(
+    botId: number,
+    name: keyof BotSwitches,
+    value: boolean,
+  ): ActionResult {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
     record.switches[name] = value;
-    if (!this.saveGate.saveRecord(record)) return { ok: false, reason: "保存失败" };
+    if (!this.saveGate.saveRecord(record))
+      return { ok: false, reason: "保存失败" };
     if (name === "sneaking") this.ops.setSneaking(botId, value);
     return { ok: true };
   }
 
-  /** 家点设为当前位置（在线限定；home 是上线/离线的锚点真源） */
-  setHomeHere(botId: number): ActionResult {
+  /**
+   * 切换常加载档位（唯一入口，命令与面板共用）。
+   *
+   * 三态生效（规格「档位调整按假人状态决定生效时机」）：
+   * - 在线且实体可用 → 立即执行建立与释放；
+   * - 在线但不可用（待重生/实体缺失）→ 只执行释放，建立留待复活或上线；
+   * - 离线 → 整条留待下次上线。
+   *
+   * **纯释放不依赖实体**，因此待重生状态下降档是立即生效的；把它报成「延后」会让玩家反复提交。
+   *
+   * **失败回滚记录**：先落库再调引擎时，引擎拒绝会让「记录说新档位、实际没调整」，而没有任何
+   * 界面能解释。因此异步链路失败时把档位写回旧值，并且只在「记录仍是我提交的那个值」时回滚
+   * ——期间可能被另一次改档覆盖，盲目回滚会把新意图冲掉。
+   */
+  setChunkLoad(viewer: Viewer, botId: number, rawMode: string): ActionResult {
     const record = this.runtime.record(botId);
     if (!record) return { ok: false, reason: "假人不存在" };
-    const pose = this.ops.readPose(botId);
-    if (!pose) return { ok: false, reason: "假人需在线才能设置家点" };
-    record.home = { position: pose.position, yaw: pose.yaw, pitch: pose.pitch };
-    record.dimensionId = pose.dimensionId;
-    return this.saveGate.saveRecord(record) ? { ok: true } : { ok: false, reason: "保存失败" };
+    if (!canManage(viewer, record, this.runtime.config)) {
+      return { ok: false, reason: "只有主人或管理员可修改该假人的常加载档位" };
+    }
+    if (!isValidMode(rawMode)) {
+      return {
+        ok: false,
+        reason: `档位非法：${String(rawMode)}（合法取值：${CHUNK_LOAD_MODES.join(" / ")}）`,
+      };
+    }
+
+    const previousMode = chunkLoadOf(record);
+    if (previousMode === rawMode) {
+      // 同档位重复提交：不落库、不调引擎；`none` 的幂等释放由应用层在改档路径里保证
+      return { ok: true };
+    }
+
+    record.chunkLoad = { mode: rawMode };
+    if (!this.saveGate.saveRecord(record))
+      return { ok: false, reason: "保存失败" };
+
+    const session = this.runtime.session(botId);
+    const state = this.runtime.stateOf(botId);
+    const usable =
+      session !== undefined &&
+      (state === "ACTIVE" || state === "WORKING") &&
+      this.ops.isPresent(botId, session.entityId ?? undefined);
+
+    const timing = planChunkLoadApply({
+      online: session !== undefined,
+      usable,
+    });
+    const transition = transitionOf(previousMode, rawMode);
+    const deferred = defersChunkLoad(timing, transition);
+
+    void applyChunkLoadChange({
+      botId,
+      previousMode,
+      nextMode: rawMode,
+      timing,
+    })
+      .then((applied) => {
+        if (applied.ok) {
+          // **只有玩家主动改档且已生效**才派发（延后 = 范围未变化，不派发）
+          if (!applied.deferred) {
+            this.events.emit("botChunkLoadChanged", {
+              botId,
+              name: record.name,
+              mode: rawMode,
+              actorKey: viewer.key,
+            });
+          }
+          return;
+        }
+        // 只有记录仍是我提交的值时才回滚
+        const current = this.runtime.record(botId);
+        if (!current || chunkLoadOf(current) !== rawMode) return;
+        current.chunkLoad = { mode: previousMode };
+        this.saveGate.saveRecord(current);
+        console.warn(
+          `[mockplayer3] 档位调整失败，已回滚为 ${previousMode}：${current.name} ${applied.reason}`,
+        );
+      })
+      .catch((e: any) => {
+        const current = this.runtime.record(botId);
+        if (!current || chunkLoadOf(current) !== rawMode) return;
+        current.chunkLoad = { mode: previousMode };
+        this.saveGate.saveRecord(current);
+        console.warn(
+          `[mockplayer3] 档位调整异常，已回滚为 ${previousMode}：${e?.message ?? e}`,
+        );
+      });
+
+    // 延后提示随返回值带回（成功分支不带 reason，失败才带）：调用方据此告诉玩家「何时生效」
+    return deferred
+      ? { ok: true, notice: chunkLoadDeferNotice(timing) }
+      : { ok: true };
+  }
+
+  /**
+   * 传送假人（命令/面板的唯一调用点）。
+   *
+   * 实际动作在 `application/Movement`：三步传送 → 位置事件 → 缓存写回一次完成。
+   * 本方法只做一层门面，避免 interface 层直接拼装这些步骤（那样必然漏掉某一环）。
+   */
+  teleportBot(botId: number, to: Point): MoveResult {
+    return moveBot(botId, to);
   }
 
   /** 切换工作模式（切换序列在 Modes；此处补权限与状态回执） */
@@ -985,7 +1374,10 @@ export class Lifecycle {
     let forced = 0;
     for (const [key, list] of groups) {
       // 主人配额豁免：adminKeys ∨ 在线真人 OP
-      const quota = onlineQuotaFor({ key, isOp: entityGateway.realPlayerIsOp(key) }, this.runtime.config);
+      const quota = onlineQuotaFor(
+        { key, isOp: entityGateway.realPlayerIsOp(key) },
+        this.runtime.config,
+      );
       if (quota >= UNLIMITED_QUOTA) continue;
       const ordered = [...list].sort((a, b) => a.name.localeCompare(b.name));
       for (const record of ordered.slice(quota)) {

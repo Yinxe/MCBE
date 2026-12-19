@@ -1,5 +1,5 @@
 // ─── 旧档迁移：一次性导入器核心（domain 纯逻辑） ─────────────────
-// 旧版 per-name JSON 记录 → schema v2 BotRecord 的纯映射；分配 botId 与触世界由 engine 薄壳负责，
+// 旧版 per-name JSON 记录 → 当前结构（v3）BotRecord 的纯映射；分配 botId 与触世界由 engine 薄壳负责，
 // 本模块纯函数拿 JSON 夹具就能单测。
 // 迁移约定：
 // - 枚举旧记录时跳过 `:inv:`/`:equip:`/`:bind` 子键，物品键走 parseLegacyItemKey。
@@ -11,25 +11,29 @@
 
 import { normalizeBotName, playerKey, validateBotName } from "./Identity";
 import type { Vec2, Vec3 } from "./Coords";
+import type { Point } from "./Location";
+import { CHUNK_LOAD_MODE } from "./ChunkLoad";
 import { defaultEnabledModes, modeAliasMap } from "./Catalog";
 import {
   DEFAULT_CREATE_QUOTA,
   DEFAULT_ONLINE_QUOTA,
   DEFAULT_TOKEN_ITEM,
-  normalizeAuxTickingRadius,
   TOKEN_ITEM_OPTIONS,
   WORK_MODE_POLICY_V_ALL_ON,
 } from "./Config";
 import type {
   BotRecord,
   EquipSlotName,
-  HomePoint,
-  RespawnPoint,
   SerializedEffect,
   StorageBinding,
   WorkMode,
 } from "./Record";
-import { CURRENT_BINDING_VERSION, EQUIP_SLOT_NAMES, INVENTORY_SIZE, isBindingShape } from "./Record";
+import {
+  CURRENT_BINDING_VERSION,
+  EQUIP_SLOT_NAMES,
+  INVENTORY_SIZE,
+  isBindingShape,
+} from "./Record";
 import { CURRENT_RECORD_VERSION } from "./RecordVersion";
 
 // ─── 旧键空间 ──
@@ -136,7 +140,11 @@ const LEGACY_TAG_MODE: Record<string, WorkMode> = {
 };
 
 /** 已知但不参与模式推导的旧标签（消费不落脏数据报备） */
-const LEGACY_KNOWN_NON_MODE_TAGS: readonly string[] = ["autoUse", "vaultMode", "fishMode"];
+const LEGACY_KNOWN_NON_MODE_TAGS: readonly string[] = [
+  "autoUse",
+  "vaultMode",
+  "fishMode",
+];
 
 /** 已被迁移消费的旧标签短名（映射/开关/标识）——其余 tag 值视为脏数据丢弃并报备 */
 const LEGACY_CONSUMED = new Set<string>([
@@ -150,7 +158,9 @@ const LEGACY_CONSUMED = new Set<string>([
 ]);
 
 function legacyTagShortName(value: string): string | undefined {
-  return value.startsWith(LEGACY_TAG_PREFIX) ? value.slice(LEGACY_TAG_PREFIX.length) : undefined;
+  return value.startsWith(LEGACY_TAG_PREFIX)
+    ? value.slice(LEGACY_TAG_PREFIX.length)
+    : undefined;
 }
 
 /**
@@ -179,10 +189,19 @@ function asVec3(value: Partial<Vec3> | undefined): Vec3 | undefined {
   return { x, y, z };
 }
 
+/** 旧版的「位置 + 朝向」复合体（新结构里位置与朝向已分离，迁移时拆开） */
+interface LegacyPose {
+  position: Vec3;
+  pitch: number;
+  yaw: number;
+}
+
 /**
  * 旧 rotation 约定 Bedrock 语义：x=pitch、y=yaw；lookTarget 一律丢弃（注视是租约不是档案）。
  */
-function toHomePoint(ps: LegacyPositionState | null | undefined, dimensionFallback: string): HomePoint | undefined {
+function toLegacyPose(
+  ps: LegacyPositionState | null | undefined,
+): LegacyPose | undefined {
   const position = asVec3(ps?.location);
   if (!position) return undefined;
   const rot = ps!.rotation;
@@ -193,19 +212,23 @@ function toHomePoint(ps: LegacyPositionState | null | undefined, dimensionFallba
   };
 }
 
-function toRespawnPoint(
+/**
+ * 旧点位 → 自带维度的点。
+ *
+ * 旧结构把维度放在点位之外，新结构里每个点自带维度：维度优先取该点位自己的声明，
+ * 缺省才回落到记录级维度。
+ */
+function toPoint(
   ps: LegacyPositionState | null | undefined,
-  home: HomePoint,
-  dimensionId: string
-): RespawnPoint {
-  const position = asVec3(ps?.location) ?? home.position;
-  const rot = ps?.rotation;
-  return {
-    position,
-    pitch: typeof rot?.x === "number" && Number.isFinite(rot.x) ? rot.x : home.pitch,
-    yaw: typeof rot?.y === "number" && Number.isFinite(rot.y) ? rot.y : home.yaw,
-    dimensionId: typeof ps?.dimension === "string" && ps.dimension.length > 0 ? ps.dimension : dimensionId,
-  };
+  fallbackPosition: Vec3,
+  dimensionFallback: string,
+): Point {
+  const position = asVec3(ps?.location) ?? fallbackPosition;
+  const dimensionId =
+    typeof ps?.dimension === "string" && ps.dimension.length > 0
+      ? ps.dimension
+      : dimensionFallback;
+  return { ...position, dimensionId };
 }
 
 // ─── 经验 / 效果 ──
@@ -220,21 +243,38 @@ function migrateEffects(raw: unknown, notices: string[]): SerializedEffect[] {
     const e = item as LegacyEffect;
     if (typeof e?.id !== "string" || e.id.length === 0) continue;
     const durationTicks =
-      typeof e.duration === "number" && Number.isFinite(e.duration) ? Math.max(0, Math.floor(e.duration)) : 0;
+      typeof e.duration === "number" && Number.isFinite(e.duration)
+        ? Math.max(0, Math.floor(e.duration))
+        : 0;
     const amplifier =
-      typeof e.amplifier === "number" && Number.isFinite(e.amplifier) ? Math.max(0, Math.floor(e.amplifier)) : 0;
+      typeof e.amplifier === "number" && Number.isFinite(e.amplifier)
+        ? Math.max(0, Math.floor(e.amplifier))
+        : 0;
     if (durationTicks <= 0) continue; // 已到期效果不回放
     out.push({ id: e.id, durationTicks, amplifier });
   }
   return out;
 }
 
-function migrateExperience(raw: unknown, notices: string[]): BotRecord["experience"] {
-  const e = (typeof raw === "object" && raw !== null ? raw : {}) as LegacyExperience;
-  const level = typeof e.level === "number" && Number.isFinite(e.level) ? Math.max(0, Math.floor(e.level)) : 0;
+function migrateExperience(
+  raw: unknown,
+  notices: string[],
+): BotRecord["experience"] {
+  const e = (
+    typeof raw === "object" && raw !== null ? raw : {}
+  ) as LegacyExperience;
+  const level =
+    typeof e.level === "number" && Number.isFinite(e.level)
+      ? Math.max(0, Math.floor(e.level))
+      : 0;
   const progress =
-    typeof e.xpProgress === "number" && Number.isFinite(e.xpProgress) ? Math.max(0, Math.floor(e.xpProgress)) : 0;
-  let totalXp = typeof e.totalXp === "number" && Number.isFinite(e.totalXp) ? Math.max(0, Math.floor(e.totalXp)) : 0;
+    typeof e.xpProgress === "number" && Number.isFinite(e.xpProgress)
+      ? Math.max(0, Math.floor(e.xpProgress))
+      : 0;
+  let totalXp =
+    typeof e.totalXp === "number" && Number.isFinite(e.totalXp)
+      ? Math.max(0, Math.floor(e.totalXp))
+      : 0;
   if (totalXp === 0 && (level > 0 || progress > 0)) {
     // 旧档可能只有 level/progress——迁移保持数值原样，不伪造总值
     notices.push("经验 totalXp 缺失，按 0 保留（回放以 level/progress 为准）");
@@ -246,7 +286,13 @@ function migrateExperience(raw: unknown, notices: string[]): BotRecord["experien
 
 /** 单条迁移输出：record+binding=成功产物；error=拒绝原因（保留旧键待查）；notices=报备 */
 export type MigrateOutcome =
-  { ok: true; record: BotRecord; binding: StorageBinding | null; notices: string[] } | { ok: false; error: string };
+  | {
+      ok: true;
+      record: BotRecord;
+      binding: StorageBinding | null;
+      notices: string[];
+    }
+  | { ok: false; error: string };
 
 /** migrateRecord 注入上下文（botId/时间戳/兜底区域由 engine 提供，保持纯函数） */
 export interface MigrateContext {
@@ -268,28 +314,46 @@ export interface MigrateContext {
  * @param ctx - botId/时间/兜底区域注入
  * @returns 迁移结果（ok/fail）
  */
-export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome {
-  if (!isLegacyRecordShape(raw)) return { ok: false, error: "记录形状非法（缺 name）" };
+export function migrateRecord(
+  raw: unknown,
+  ctx: MigrateContext,
+): MigrateOutcome {
+  if (!isLegacyRecordShape(raw))
+    return { ok: false, error: "记录形状非法（缺 name）" };
 
   const name = normalizeBotName(String(raw.name));
   const nameError = validateBotName(name);
-  if (nameError) return { ok: false, error: `名字不可迁移（${raw.name}）：${nameError}` };
+  if (nameError)
+    return { ok: false, error: `名字不可迁移（${raw.name}）：${nameError}` };
 
   const notices: string[] = [];
-  if (typeof raw.name === "string" && raw.name !== name) notices.push(`名字已规范化 ${raw.name} → ${name}`);
+  if (typeof raw.name === "string" && raw.name !== name)
+    notices.push(`名字已规范化 ${raw.name} → ${name}`);
 
   // 点位：lastPoint 优先（最后已知位置），缺则 respawnPoint；双缺 = 无法定家 → 拒绝
   const dimensionFromPoint =
-    typeof raw.lastPoint?.dimension === "string" && raw.lastPoint.dimension.length > 0
+    typeof raw.lastPoint?.dimension === "string" &&
+    raw.lastPoint.dimension.length > 0
       ? raw.lastPoint.dimension
-      : typeof raw.respawnPoint?.dimension === "string" && raw.respawnPoint.dimension.length > 0
+      : typeof raw.respawnPoint?.dimension === "string" &&
+          raw.respawnPoint.dimension.length > 0
         ? raw.respawnPoint.dimension
         : "overworld";
-  const home = toHomePoint(raw.lastPoint ?? raw.respawnPoint, dimensionFromPoint);
-  if (!home) {
-    return { ok: false, error: "缺少合法点位（lastPoint/respawnPoint 均损坏），保留旧键待查" };
+  const pose = toLegacyPose(raw.lastPoint ?? raw.respawnPoint);
+  if (!pose) {
+    return {
+      ok: false,
+      error: "缺少合法点位（lastPoint/respawnPoint 均损坏），保留旧键待查",
+    };
   }
-  const respawnPoint = toRespawnPoint(raw.respawnPoint, home, dimensionFromPoint);
+  // 三槽位：当前坐标取最后已知位置；重生点单独取（缺则回落到当前坐标）；
+  // 死亡点不迁移——旧档的死亡点仅用于展示，编造或搬运都会让玩家看到一个来历不明的位置
+  const position: Point = { ...pose.position, dimensionId: dimensionFromPoint };
+  const respawnPoint = toPoint(
+    raw.respawnPoint,
+    pose.position,
+    dimensionFromPoint,
+  );
 
   // 标签：消费旧定义，映射开关/模式；未知值丢弃并报备
   let modeFromTags: WorkMode | undefined;
@@ -315,7 +379,11 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
 
   // workMode 优先级：字段（含中文别名；缺/"none" 视为未设置）> 行为标签映射 > 旧 aiBehavior > none
   let workMode = normalizeLegacyWorkMode(raw.workMode);
-  if (workMode === undefined && typeof raw.workMode === "string" && raw.workMode.trim().length > 0) {
+  if (
+    workMode === undefined &&
+    typeof raw.workMode === "string" &&
+    raw.workMode.trim().length > 0
+  ) {
     notices.push(`workMode "${raw.workMode}" 无法识别，按标签映射兜底`);
   }
   if (workMode === undefined || workMode === "none") {
@@ -330,7 +398,8 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
       notices.push(`工作模式由${source}迁移为 ${fallback}`);
     }
   }
-  if (workMode === "follow") notices.push("跟随目标旧版未持久化，需重新指定（/mp:follow）");
+  if (workMode === "follow")
+    notices.push("跟随目标旧版未持久化，需重新指定（/mp:follow）");
 
   // 物品仓：绑定表同构零复制采纳；无/损坏 → binding=null，regionId 兜底为新建仓区
   let binding: StorageBinding | null = null;
@@ -344,21 +413,29 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
     };
     regionId = ctx.legacyBinding.regionId;
   } else if (ctx.legacyBinding !== undefined && ctx.legacyBinding !== null) {
-    notices.push("旧绑定表损坏，按空仓迁移（物品视为丢失，保留旧键可人工找回）");
+    notices.push(
+      "旧绑定表损坏，按空仓迁移（物品视为丢失，保留旧键可人工找回）",
+    );
   }
 
   const ownerKey =
-    typeof raw.ownerName === "string" && raw.ownerName.trim().length > 0 ? playerKey(raw.ownerName.trim()) : null;
-  if (ownerKey === null) notices.push("无主人，迁移后仅管理员可管理（首次操作可认领，FR-A1）");
+    typeof raw.ownerName === "string" && raw.ownerName.trim().length > 0
+      ? playerKey(raw.ownerName.trim())
+      : null;
+  if (ownerKey === null)
+    notices.push("无主人，迁移后仅管理员可管理（首次操作可认领，FR-A1）");
 
   const record: BotRecord = {
     recordVersion: CURRENT_RECORD_VERSION,
     botId: ctx.botId,
     name,
     ownerKey,
-    dimensionId: dimensionFromPoint,
-    home,
+    position,
     respawnPoint,
+    deathPoint: undefined,
+    bodyRotation: { y: pose.yaw },
+    headRotation: { x: pose.pitch, y: pose.yaw },
+    chunkLoad: { mode: CHUNK_LOAD_MODE.NONE },
     workMode: workMode ?? "none",
     switches: {
       sneaking: raw.isSneaking === true,
@@ -382,12 +459,20 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
     createdAt: ctx.now,
     updatedAt: ctx.now,
   };
-  if (raw.spawnMode !== undefined) notices.push("spawnMode（旧生成模式）已废弃，不迁移");
-  if (raw.woodcutMode !== undefined) notices.push("woodcutMode（旧砍树子模式）新版已移除砍树能力，不迁移");
-  if (raw.controllerId !== undefined) notices.push("controllerId（旧体态控制会话）新版已移除该能力，不迁移");
-  if (raw.deathPoint) notices.push("deathPoint 不迁移（死亡点仅展示用，v2 由上线提示替代）");
+  if (raw.spawnMode !== undefined)
+    notices.push("spawnMode（旧生成模式）已废弃，不迁移");
+  if (raw.woodcutMode !== undefined)
+    notices.push("woodcutMode（旧砍树子模式）新版已移除砍树能力，不迁移");
+  if (raw.controllerId !== undefined)
+    notices.push("controllerId（旧体态控制会话）新版已移除该能力，不迁移");
+  if (raw.deathPoint)
+    notices.push(
+      "deathPoint 不迁移（旧档死亡点仅展示用；新结构由运行时按实际死亡位置记录）",
+    );
   if (raw.actionIntervalTicks !== undefined)
-    notices.push("actionIntervalTicks（旧动作间隔）新版节拍写死，不迁移（用户规格 2026-09-28）");
+    notices.push(
+      "actionIntervalTicks（旧动作间隔）新版节拍写死，不迁移（用户规格 2026-09-28）",
+    );
   return { ok: true, record, binding, notices };
 }
 
@@ -397,7 +482,10 @@ export function migrateRecord(raw: unknown, ctx: MigrateContext): MigrateOutcome
  * @param legacyName - 旧记录名
  * @returns 是否跳过
  */
-export function shouldSkipLegacy(nameIndex: ReadonlyMap<string, number>, legacyName: string): boolean {
+export function shouldSkipLegacy(
+  nameIndex: ReadonlyMap<string, number>,
+  legacyName: string,
+): boolean {
   return nameIndex.has(normalizeBotName(legacyName));
 }
 
@@ -412,17 +500,24 @@ export const LEGACY_CONFIG_KEY = "mockplayer:config";
  * - quotas/onlineQuotas 逐玩家覆盖 → perPlayer.playerKey；
  * - enabledWorkModes → 全量布尔表：显式 true 才启用，缺省全禁；
  * - menuTriggerItemId：null=关信物仅命令；非选项表物品回退默认木棍；
- * - safeCooldownSeconds / auxTickingRadius：v2 无此字段——报备丢弃。
+ * - safeCooldownSeconds / auxTickingRadius：新版无此字段——报备丢弃（后者随命令建区通道退场）。
  * @param raw - 旧配置 JSON.parse 产物
  * @returns v2 形状配置与报备列表
  */
-export function migrateLegacyConfig(raw: unknown): { value: Record<string, unknown>; notices: string[] } {
+export function migrateLegacyConfig(raw: unknown): {
+  value: Record<string, unknown>;
+  notices: string[];
+} {
   const notices: string[] = [];
-  const s = (typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  const s = (
+    typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {}
+  ) as Record<string, unknown>;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw))
     notices.push("旧配置形状非法，按空配置迁移（全默认）");
   const num = (v: unknown, fb: number): number =>
-    typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.floor(v)) : fb;
+    typeof v === "number" && Number.isFinite(v)
+      ? Math.max(0, Math.floor(v))
+      : fb;
 
   const perPlayer: Record<string, { create?: number; online?: number }> = {};
   const collect = (src: unknown, field: "create" | "online"): void => {
@@ -436,12 +531,18 @@ export function migrateLegacyConfig(raw: unknown): { value: Record<string, unkno
   collect(s.onlineQuotas, "online");
 
   const adminKeys: string[] = Array.isArray(s.admins)
-    ? s.admins.filter((a): a is string => typeof a === "string" && a.trim().length > 0).map((a) => playerKey(a))
+    ? s.admins
+        .filter(
+          (a): a is string => typeof a === "string" && a.trim().length > 0,
+        )
+        .map((a) => playerKey(a))
     : [];
 
   const legacyEnabled = new Map<WorkMode, boolean>();
   const enabledRaw =
-    typeof s.enabledWorkModes === "object" && s.enabledWorkModes !== null && !Array.isArray(s.enabledWorkModes)
+    typeof s.enabledWorkModes === "object" &&
+    s.enabledWorkModes !== null &&
+    !Array.isArray(s.enabledWorkModes)
       ? (s.enabledWorkModes as Record<string, unknown>)
       : undefined;
   if (enabledRaw) {
@@ -463,7 +564,10 @@ export function migrateLegacyConfig(raw: unknown): { value: Record<string, unkno
     if (legacy !== undefined) workModeEnabled[mode] = legacy;
   }
 
-  let tokenItem: { enabled: boolean; typeId: string } = { enabled: true, typeId: DEFAULT_TOKEN_ITEM };
+  let tokenItem: { enabled: boolean; typeId: string } = {
+    enabled: true,
+    typeId: DEFAULT_TOKEN_ITEM,
+  };
   if (s.menuTriggerItemId === null) {
     tokenItem = { enabled: false, typeId: DEFAULT_TOKEN_ITEM };
   } else if (typeof s.menuTriggerItemId === "string") {
@@ -474,12 +578,16 @@ export function migrateLegacyConfig(raw: unknown): { value: Record<string, unkno
     }
   }
 
-  if (s.safeCooldownSeconds !== undefined) notices.push("safeCooldownSeconds（安全上下线冷却）v2 无对位，未迁移");
+  if (s.safeCooldownSeconds !== undefined)
+    notices.push("safeCooldownSeconds（安全上下线冷却）v2 无对位，未迁移");
+  if (s.auxTickingRadius !== undefined)
+    notices.push(
+      "auxTickingRadius（全局常加载半径）已随命令建区通道退场，未迁移；范围改由每个假人的档位决定",
+    );
   if (s.autoOnlineOnRestart !== undefined)
-    notices.push("autoOnlineOnRestart（重启征询自动上线）新版已移除该功能，未迁移（重启后假人一律保持离线）");
-  const auxTickingRadius = normalizeAuxTickingRadius(s.auxTickingRadius);
-  if (s.auxTickingRadius !== undefined && s.auxTickingRadius !== auxTickingRadius)
-    notices.push(`auxTickingRadius 旧值 ${String(s.auxTickingRadius)} 非 0/4/6/8，按模拟${auxTickingRadius}迁入`);
+    notices.push(
+      "autoOnlineOnRestart（重启征询自动上线）新版已移除该功能，未迁移（重启后假人一律保持离线）",
+    );
 
   return {
     value: {
@@ -490,10 +598,12 @@ export function migrateLegacyConfig(raw: unknown): { value: Record<string, unkno
       },
       workModeEnabled,
       workModePolicyVersion: WORK_MODE_POLICY_V_ALL_ON,
-      ownerDownOfflineDefault: typeof s.ownerOfflineAutoOffline === "boolean" ? s.ownerOfflineAutoOffline : false,
+      ownerDownOfflineDefault:
+        typeof s.ownerOfflineAutoOffline === "boolean"
+          ? s.ownerOfflineAutoOffline
+          : false,
       adminKeys,
       tokenItem,
-      auxTickingRadius,
       debugLog: false,
     },
     notices,
@@ -519,7 +629,8 @@ export function parseLegacyItemKey(id: string): LegacyItemKey | undefined {
   const token = m[3]!;
   if (m[2] === "inv") {
     const n = Number(token);
-    if (Number.isInteger(n) && n >= 0 && n < INVENTORY_SIZE) return { name, slot: { kind: "inv", slot: n } };
+    if (Number.isInteger(n) && n >= 0 && n < INVENTORY_SIZE)
+      return { name, slot: { kind: "inv", slot: n } };
     return { name };
   }
   if ((EQUIP_SLOT_NAMES as readonly string[]).includes(token)) {
@@ -530,7 +641,10 @@ export function parseLegacyItemKey(id: string): LegacyItemKey | undefined {
 
 /** 旧物品残留键判定：前缀 + `:inv:`/`:equip:` 子串 */
 export function isLegacyItemResidueKey(id: string): boolean {
-  return id.startsWith(LEGACY_DP_PREFIX) && (id.includes(":inv:") || id.includes(":equip:"));
+  return (
+    id.startsWith(LEGACY_DP_PREFIX) &&
+    (id.includes(":inv:") || id.includes(":equip:"))
+  );
 }
 
 /** 旧序列化物品（engine 解码入仓的输入形状） */
@@ -552,7 +666,9 @@ export interface LegacySerializedItem {
 }
 
 /** 旧物品 JSON 最低可解析判定：仅认 typeId 为非空 string */
-export function isSerializedItemShape(value: unknown): value is LegacySerializedItem {
+export function isSerializedItemShape(
+  value: unknown,
+): value is LegacySerializedItem {
   if (typeof value !== "object" || value === null) return false;
   const v = value as { typeId?: unknown };
   return typeof v.typeId === "string" && v.typeId.length > 0;

@@ -22,7 +22,11 @@ import type { SharedPool } from "../../domain/Pool";
 import { ACTION_HOLD_TTL_TICKS, blockKey } from "../../domain/Leases";
 import { ownerBotId } from "../../domain/Session";
 import { HarvestBrain } from "../../domain/HarvestAI";
-import type { HarvestCommand, HarvestScanJob, HarvestSenses } from "../../domain/HarvestAI";
+import type {
+  HarvestCommand,
+  HarvestScanJob,
+  HarvestSenses,
+} from "../../domain/HarvestAI";
 import { readBlock } from "../../engine/Atomic";
 import { mover } from "../../engine/Mover";
 import { aimCell, stopSwing, swingCell } from "../../engine/Hands";
@@ -30,11 +34,11 @@ import { suction } from "../../engine/DropSuction";
 import { makeEnsureTool } from "../../engine/ToolKit";
 import { RegionScanner } from "../../engine/Scanner";
 import {
-  KEEPALIVE_FORCE_RELEASE_TICKS,
+  INHERIT_AREA_RADIUS,
   WORK_RECENTER_CHUNKS,
-  tickingAreas,
-  workAreaName,
-} from "../../engine/TickingAreas";
+  workAreaIdOf,
+} from "../../domain/ChunkLoad";
+import { createSeedArea, removeSeedArea } from "../../engine/ChunkLoad";
 import type { Runtime } from "../Runtime";
 import type { CapabilityHost } from "./Common";
 import { ctxOf } from "./Common";
@@ -74,7 +78,7 @@ export class HarvestCap implements Capability {
   constructor(
     private readonly runtime: Runtime,
     private readonly host: CapabilityHost,
-    private readonly kind: HarvestKindId
+    private readonly kind: HarvestKindId,
   ) {
     this.id = `harvest_${kind}` as HarvestMode;
     this.recipe = harvestRecipe(kind);
@@ -100,7 +104,14 @@ export class HarvestCap implements Capability {
     const ctx = ctxOf(cap.data, this.id, seedCtx);
     session.leases.renew("hands", this.id, now, ACTION_HOLD_TTL_TICKS);
     session.leases.renew("motion", this.id, now, ACTION_HOLD_TTL_TICKS);
-    if (ctx.breakingKey) session.leases.renew("breaking", this.id, now, ACTION_HOLD_TTL_TICKS, ctx.breakingKey);
+    if (ctx.breakingKey)
+      session.leases.renew(
+        "breaking",
+        this.id,
+        now,
+        ACTION_HOLD_TTL_TICKS,
+        ctx.breakingKey,
+      );
     const self = mover.snapshotOf(session.botId);
     if (!self) {
       cap.phase = { name: "PLAN", nextWakeAt: now + HARVEST_RECHECK_TICKS };
@@ -110,7 +121,12 @@ export class HarvestCap implements Capability {
     const grounds = this.runtime.harvestGrounds;
     const dimId = self.dimensionId;
     if (ctx.brain && ctx.brainDim !== dimId) this.forfeitBrain(session, ctx); // 换维：旧域持点先归还
-    const brain = this.ensureBrain(session, ctx, dimId, grounds.pool(dimId, this.kind));
+    const brain = this.ensureBrain(
+      session,
+      ctx,
+      dimId,
+      grounds.pool(dimId, this.kind),
+    );
     if (ctx.walkResult) {
       brain.standDone(ctx.walkResult);
       ctx.walkResult = null;
@@ -135,9 +151,7 @@ export class HarvestCap implements Capability {
     suction.releaseBot(session.botId);
     if (ctx.workCenterChunk !== null && ctx.workCenterDim !== null) {
       // 停机卸载工作保活：宽限 + 强制兜底两道
-      const wa = workAreaName(session.botId);
-      tickingAreas.scheduleRelease(wa, ctx.workCenterDim);
-      tickingAreas.scheduleRelease(wa, ctx.workCenterDim, KEEPALIVE_FORCE_RELEASE_TICKS);
+      removeSeedArea(workAreaIdOf(session.botId));
     }
     ctx.workCenterChunk = null;
     ctx.workCenterDim = null;
@@ -147,7 +161,12 @@ export class HarvestCap implements Capability {
 
   // ─── 私有：大脑装配 ──
 
-  private ensureBrain(session: Session, ctx: HarvestCtx, dimId: string, pool: SharedPool<HarvestPoint>): HarvestBrain {
+  private ensureBrain(
+    session: Session,
+    ctx: HarvestCtx,
+    dimId: string,
+    pool: SharedPool<HarvestPoint>,
+  ): HarvestBrain {
     if (ctx.brain && ctx.brainDim === dimId) return ctx.brain;
     const grounds = this.runtime.harvestGrounds;
     const senses: HarvestSenses = {
@@ -164,7 +183,10 @@ export class HarvestCap implements Capability {
       markScanned: (now) => grounds.markScanned(dimId, this.kind, now),
       claimLive: (holder) => {
         const botId = ownerBotId(holder);
-        return botId !== undefined && this.runtime.session(botId)?.sessionId === holder;
+        return (
+          botId !== undefined &&
+          this.runtime.session(botId)?.sessionId === holder
+        );
       },
     });
     ctx.brainDim = dimId;
@@ -181,8 +203,15 @@ export class HarvestCap implements Capability {
     ctx.brainDim = null;
   }
 
-  private startScan(dimId: string, rect: { min: Vec3; max: Vec3 }, types: readonly string[]): HarvestScanJob {
-    const scanner = new RegionScanner(dimId, rect, types, { requireAirAbove: false, allowUnloaded: true });
+  private startScan(
+    dimId: string,
+    rect: { min: Vec3; max: Vec3 },
+    types: readonly string[],
+  ): HarvestScanJob {
+    const scanner = new RegionScanner(dimId, rect, types, {
+      requireAirAbove: false,
+      allowUnloaded: true,
+    });
     return {
       step: (budget) => scanner.step(budget),
       get done() {
@@ -197,14 +226,23 @@ export class HarvestCap implements Capability {
   // ─── 私有：指令落地 ──
 
   /** @returns true=本拍终止（autoStop 已切模式） */
-  private execute(session: Session, ctx: HarvestCtx, now: number, dimId: string, cmd: HarvestCommand): boolean {
+  private execute(
+    session: Session,
+    ctx: HarvestCtx,
+    now: number,
+    dimId: string,
+    cmd: HarvestCommand,
+  ): boolean {
     const botId = session.botId;
     switch (cmd.op) {
       case "navigate": {
         // 走位结论一律由 engine 的位置观测得出（Mover.walkTo）；结论缓冲，下一拍回灌大脑
         const gen = ++ctx.walkGen;
         mover
-          .walkTo(botId, cmd.to, { speed: HARVEST_NAV_SPEED, timeoutTicks: HARVEST_NAV_WALK_BUDGET_TICKS })
+          .walkTo(botId, cmd.to, {
+            speed: HARVEST_NAV_SPEED,
+            timeoutTicks: HARVEST_NAV_WALK_BUDGET_TICKS,
+          })
           .then((outcome) => {
             if (gen !== ctx.walkGen) return; // 已被新走位/停机取代——迟到结论丢弃
             ctx.walkResult = outcome;
@@ -224,7 +262,11 @@ export class HarvestCap implements Capability {
       }
       case "swing": {
         if (!this.holdBreaking(session, ctx, now, cmd.cell)) return false; // 同格被他假人占：本拍空过，大脑按无进展裁决
-        if (!swingCell(botId, cmd.cell)) this.dbg(session, `挥拍未被受理 (${cmd.cell.x},${cmd.cell.y},${cmd.cell.z})`);
+        if (!swingCell(botId, cmd.cell))
+          this.dbg(
+            session,
+            `挥拍未被受理 (${cmd.cell.x},${cmd.cell.y},${cmd.cell.z})`,
+          );
         return false;
       }
       case "stopSwing":
@@ -235,7 +277,12 @@ export class HarvestCap implements Capability {
         }
         return false;
       case "suck":
-        suction.suck(dimId, cmd.center, (typeId) => this.recipe.acceptsDrop(typeId), botId);
+        suction.suck(
+          dimId,
+          cmd.center,
+          (typeId) => this.recipe.acceptsDrop(typeId),
+          botId,
+        );
         return false;
       case "autoStop":
         this.host.autoStop(botId, cmd.reason);
@@ -244,7 +291,11 @@ export class HarvestCap implements Capability {
   }
 
   /** forfeit 路径只落急停两类指令（租约可能已随模式切换撤走，不再触池） */
-  private executeCommandOnly(session: Session, ctx: HarvestCtx, cmd: HarvestCommand): void {
+  private executeCommandOnly(
+    session: Session,
+    ctx: HarvestCtx,
+    cmd: HarvestCommand,
+  ): void {
     if (cmd.op === "stopSwing") {
       stopSwing(session.botId);
       if (ctx.breakingKey) {
@@ -259,12 +310,22 @@ export class HarvestCap implements Capability {
     session: Session,
     ctx: HarvestCtx,
     now: number,
-    cell: { x: number; y: number; z: number }
+    cell: { x: number; y: number; z: number },
   ): boolean {
     const key = blockKey(cell.x, cell.y, cell.z);
     if (ctx.breakingKey === key) return true;
-    if (ctx.breakingKey) session.leases.release("breaking", this.id, ctx.breakingKey);
-    if (!session.leases.acquire("breaking", this.id, "HOLD", now, ACTION_HOLD_TTL_TICKS, key).ok) {
+    if (ctx.breakingKey)
+      session.leases.release("breaking", this.id, ctx.breakingKey);
+    if (
+      !session.leases.acquire(
+        "breaking",
+        this.id,
+        "HOLD",
+        now,
+        ACTION_HOLD_TTL_TICKS,
+        key,
+      ).ok
+    ) {
       ctx.breakingKey = "";
       return false;
     }
@@ -275,12 +336,16 @@ export class HarvestCap implements Capability {
   // ─── 私有：工作区保活 ──
 
   /**
-   * 以脚位所在区块为心维护圆 r=4 常载区（tickingarea add circle，F-20），使 ±16 格扫描盒
+   * 以脚位所在区块为心维护矩形 r=4 常载区（管理器接口，F-20），使 ±16 格扫描盒
    * 落在已加载块内——否则 getBlocks 命中未加载块抛 UnloadedChunksError，
    * 整轮扫描判失败、树位取不到。脚位区块距中心 ≥ WORK_RECENTER_CHUNKS 即重划；
    * 创建失败（含容量上限）只警告留痕，同一中心不重试，待脚位漂移再划。
    */
-  private keepWorkArea(session: Session, ctx: HarvestCtx, self: { location: Vec3; dimensionId: string }): void {
+  private keepWorkArea(
+    session: Session,
+    ctx: HarvestCtx,
+    self: { location: Vec3; dimensionId: string },
+  ): void {
     const cx = Math.floor(self.location.x / 16);
     const cz = Math.floor(self.location.z / 16);
     const drift =
@@ -291,18 +356,31 @@ export class HarvestCap implements Capability {
     if (!drift) return;
     ctx.workCenterChunk = { cx, cz };
     ctx.workCenterDim = self.dimensionId;
-    const center = { x: cx * 16 + 8, y: Math.floor(self.location.y), z: cz * 16 + 8 };
-    const r = tickingAreas.ensureWorkArea(session.botId, self.dimensionId, center);
-    if (!r.ok) {
-      this.dbg(session, `工作保活失败（${r.reason}）`);
-      return;
-    }
-    this.dbg(session, `工作保活 区块(${cx},${cz}) 圆r=4`);
+    const center = {
+      x: cx * 16 + 8,
+      y: Math.floor(self.location.y),
+      z: cz * 16 + 8,
+    };
+    // 保活区是临时矩形区：先删同名再建，失败只留痕（同一中心不重试，等漂移再划）
+    removeSeedArea(workAreaIdOf(session.botId));
+    void createSeedArea(
+      self.dimensionId,
+      { ...center, dimensionId: self.dimensionId },
+      INHERIT_AREA_RADIUS,
+      workAreaIdOf(session.botId),
+    ).then((r) => {
+      if (!r.ok) this.dbg(session, `工作保活失败（${r.reason}）`);
+      else
+        this.dbg(
+          session,
+          `工作保活 区块(${cx},${cz}) 矩形 r=${INHERIT_AREA_RADIUS}`,
+        );
+    });
   }
 
   private dbg(session: Session, detail: string): void {
     console.warn(
-      `[mockplayer3] ${this.recipe.label} ${this.runtime.record(session.botId)?.name ?? session.botId} ${detail}`
+      `[mockplayer3] ${this.recipe.label} ${this.runtime.record(session.botId)?.name ?? session.botId} ${detail}`,
     );
   }
 }

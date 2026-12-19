@@ -1352,6 +1352,25 @@ landedAt=target  windowAnchorDecides=true
 | `kill()` / `respawn()` 不加载区块 | **在主世界测得，且当时尚未发现 `isChunkLoaded` 的 Y 轴敏感问题**，未在 `fp:test` 复测 |
 | 主世界 / 下界 / 末地同构 | 仅早期主世界测过「生成不加载」，设置加载中心的行为未测 |
 
+## 本仓实现落点（2026-12 常加载重构后）
+
+本节记录本仓库**现在用的是哪条通道**，与上文「引擎能做什么」分开看：
+
+| 用途 | 本仓通道 |
+| --- | --- |
+| 弱加载（加载中心） | `setSpawnPoint` 指向假人当前位置；释放时先迁主世界原点再清除 |
+| 继承层 | `world.tickingAreaManager` 建 9×9 区 → 等 Promise → 卸载该区（留 57 格） |
+| 大范围加载 | 带 `minecraft:tick_world` 的自定义实体 `mockplayer3:ticking`，骑在假人肩上、由座位跟随 |
+| 测试维度 | **行为包 JSON 声明**（`behavior_packs/*/dimensions/*.json`），不再脚本注册 |
+| 命令建区 | **已整体退出**：`tickingarea` 命令建的区脚本枚举不出、跨维度删不到，本项目不再使用 |
+
+两处必须知道的历史包袱：
+
+1. **旧的命令建区残留无法自动清理**：`tpa:*` 时代的区对管理器不可见，升级后请用
+   `/tickingarea list all-dimensions` 与 `/tickingarea remove` 手工清理一次。
+2. **`removeTickingArea` 的签名没有维度参数**，因此跨维度释放不能靠删区，只能靠「迁加载中心」
+   ——这也是「常加载区一律由管理器创建」这条约束的由来。
+
 ## 给正式模组开发的提示
 
 **这份文档记录的是引擎行为，不是对我们实现的约束。** 开发时按下面理解：

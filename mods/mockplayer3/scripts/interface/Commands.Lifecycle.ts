@@ -38,12 +38,15 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
     async execute(ctx, a) {
       const botName = String(a.name ?? "").trim();
       if (!botName) {
-        ctx.say(`${color.error}请填写假人名字：${color.muted}/mp:create <名字> [坐标] [维度]`);
+        ctx.say(
+          `${color.error}请填写假人名字：${color.muted}/mp:create <名字> [坐标] [维度]`,
+        );
         return;
       }
       const pos = ctx.coord(a.location, ctx.player.location);
       let dimensionId = ctx.player.dimension.id;
-      const dimRaw = a.dimension === undefined ? "" : String(a.dimension).trim();
+      const dimRaw =
+        a.dimension === undefined ? "" : String(a.dimension).trim();
       if (dimRaw) {
         try {
           dimensionId = world.getDimension(dimRaw).id;
@@ -56,8 +59,9 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       const created = services.lifecycle.create(
         ctx.viewer,
         botName,
-        { position: pos, yaw: rot.y, pitch: rot.x },
-        dimensionId
+        { ...pos, dimensionId },
+        rot.y,
+        rot.x,
       );
       if (!created.ok) {
         ctx.say(`${color.error}${created.reason}`);
@@ -67,12 +71,16 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
         ctx.say(`${color.error}建档回执异常（缺少 botId）`);
         return;
       }
-      services.lifecycle.setSwitch(created.botId, "sneaking", ctx.player.isSneaking);
+      services.lifecycle.setSwitch(
+        created.botId,
+        "sneaking",
+        ctx.player.isSneaking,
+      );
       const on = await services.lifecycle.online(ctx.viewer, created.botId);
       ctx.say(
         on.ok
           ? `${color.success}成功创建假人 ${color.playerName}${created.name}${color.accent} [自动重生]`
-          : `${color.error}假人 ${color.playerName}${created.name}${color.error} 已建档但上线失败: ${on.reason ?? "unknown"}`
+          : `${color.error}假人 ${color.playerName}${created.name}${color.error} 已建档但上线失败: ${on.reason ?? "unknown"}`,
       );
     },
   },
@@ -85,14 +93,16 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       const t = ctx.bot(String(a.name));
       if (!t) return;
       if (isOnline(t.botId)) {
-        ctx.say(`${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经在线`);
+        ctx.say(
+          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经在线`,
+        );
         return;
       }
       const res = await services.lifecycle.online(ctx.viewer, t.botId);
       ctx.say(
         res.ok
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已上线`
-          : `${color.error}${t.record.name} 上线失败: ${res.reason ?? "unknown"}`
+          : `${color.error}${t.record.name} 上线失败: ${res.reason ?? "unknown"}`,
       );
     },
   },
@@ -105,15 +115,19 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       const t = ctx.bot(String(a.name));
       if (!t) return;
       if (!isOnline(t.botId)) {
-        ctx.say(`${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经离线`);
+        ctx.say(
+          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经离线`,
+        );
         return;
       }
-      ctx.say(`${color.muted}正在安全下线 ${color.playerName}${t.record.name}${color.muted} ...`);
+      ctx.say(
+        `${color.muted}正在安全下线 ${color.playerName}${t.record.name}${color.muted} ...`,
+      );
       const res = await services.lifecycle.offline(t.botId, "command");
       ctx.say(
         res.ok
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已安全下线`
-          : `${color.error}${t.record.name} 下线失败: ${res.reason ?? "unknown"}`
+          : `${color.error}${t.record.name} 下线失败: ${res.reason ?? "unknown"}`,
       );
     },
   },
@@ -127,15 +141,19 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       const t = ctx.bot(String(a.name));
       if (!t) return;
       if (isOnline(t.botId)) {
-        ctx.say(`${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经在线`);
+        ctx.say(
+          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经在线`,
+        );
         return;
       }
-      ctx.say(`${color.muted}正在为 ${color.playerName}${t.record.name}${color.muted} 安全上线（排队中）...`);
+      ctx.say(
+        `${color.muted}正在为 ${color.playerName}${t.record.name}${color.muted} 安全上线（排队中）...`,
+      );
       const res = await services.lifecycle.online(ctx.viewer, t.botId);
       ctx.say(
         res.ok
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已安全上线`
-          : `${color.error}${t.record.name} 安全上线失败: ${res.reason ?? "unknown"}`
+          : `${color.error}${t.record.name} 安全上线失败: ${res.reason ?? "unknown"}`,
       );
     },
   },
@@ -148,15 +166,19 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       const t = ctx.bot(String(a.name));
       if (!t) return;
       if (!isOnline(t.botId)) {
-        ctx.say(`${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经离线`);
+        ctx.say(
+          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经离线`,
+        );
         return;
       }
-      ctx.say(`${color.muted}正在为 ${color.playerName}${t.record.name}${color.muted} 安全下线（排队中）...`);
+      ctx.say(
+        `${color.muted}正在为 ${color.playerName}${t.record.name}${color.muted} 安全下线（排队中）...`,
+      );
       const res = await services.lifecycle.offline(t.botId, "command");
       ctx.say(
         res.ok
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已安全下线`
-          : `${color.error}${t.record.name} 安全下线失败: ${res.reason ?? "unknown"}`
+          : `${color.error}${t.record.name} 安全下线失败: ${res.reason ?? "unknown"}`,
       );
     },
   },
@@ -168,12 +190,14 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
     async execute(ctx, a) {
       const t = ctx.bot(String(a.name));
       if (!t) return;
-      ctx.say(`${color.muted}正在重连 ${color.playerName}${t.record.name}${color.muted} ...`);
+      ctx.say(
+        `${color.muted}正在重连 ${color.playerName}${t.record.name}${color.muted} ...`,
+      );
       const res = await services.lifecycle.reconnect(ctx.viewer, t.botId);
       ctx.say(
         res.ok
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已重连上线`
-          : `${color.error}${t.record.name} 重连失败: ${res.reason ?? "unknown"}`
+          : `${color.error}${t.record.name} 重连失败: ${res.reason ?? "unknown"}`,
       );
     },
   },
@@ -189,7 +213,7 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       ctx.say(
         res.ok
           ? `${color.success}已删除假人 ${color.playerName}${t.record.name}${color.success}，物品和经验已回收`
-          : `${color.error}${res.reason}`
+          : `${color.error}${res.reason}`,
       );
     },
   },
@@ -203,12 +227,14 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       if (!t) return;
       // 不可用提示用信息色而非错误色
       if (!isOnline(t.botId)) {
-        ctx.say(`${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 不在线，无法杀死`);
+        ctx.say(
+          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 不在线，无法杀死`,
+        );
         return;
       }
       if (isDying(t.botId)) {
         ctx.say(
-          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经死亡，无需重复杀死`
+          `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已经死亡，无需重复杀死`,
         );
         return;
       }
@@ -216,7 +242,7 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       ctx.say(
         r.ok
           ? `${color.success}已杀死假人 ${color.playerName}${t.record.name}`
-          : `${color.error}杀死假人失败: ${r.reason}`
+          : `${color.error}杀死假人失败: ${r.reason}`,
       );
     },
   },
@@ -237,7 +263,7 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       ctx.say(
         next
           ? `${color.success}假人 ${color.playerName}${t.record.name}${color.success} 已开启自动重生`
-          : `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已关闭自动重生`
+          : `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 已关闭自动重生`,
       );
     },
   },
@@ -253,7 +279,7 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       ctx.say(
         r.ok
           ? `${color.success}已更新 ${color.playerName}${t.record.name}${color.success} 的重生点`
-          : `${color.error}${r.reason}`
+          : `${color.error}${r.reason}`,
       );
     },
   },
@@ -276,13 +302,18 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
         return;
       }
       const parts: string[] = [];
-      if (r.items > 0) parts.push(`${color.success}${r.items}${color.muted} 件物品`);
-      if (r.overflow > 0) parts.push(`${color.playerName}${r.overflow}${color.muted} 件溢出掉落`);
-      if (r.xp > 0) parts.push(`${color.accent}${r.xp} XP${color.muted}（Lv.${r.xpLevel}）`);
+      if (r.items > 0)
+        parts.push(`${color.success}${r.items}${color.muted} 件物品`);
+      if (r.overflow > 0)
+        parts.push(`${color.playerName}${r.overflow}${color.muted} 件溢出掉落`);
+      if (r.xp > 0)
+        parts.push(
+          `${color.accent}${r.xp} XP${color.muted}（Lv.${r.xpLevel}）`,
+        );
       ctx.say(
         parts.length
           ? `${color.success}已从 ${color.playerName}${t.record.name}${color.success} 回收: ${parts.join("、")}`
-          : `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 背包是空的`
+          : `${color.playerName}假人 ${color.playerName}${t.record.name}${color.playerName} 背包是空的`,
       );
     },
   },
@@ -300,7 +331,9 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
       const t = ctx.bot(name);
       if (!t) return;
       if (!isOnline(t.botId)) {
-        ctx.say(`${color.error}假人 ${color.playerName}${name} ${color.error}不在线，请先上线`);
+        ctx.say(
+          `${color.error}假人 ${color.playerName}${name} ${color.error}不在线，请先上线`,
+        );
         return;
       }
       const hadData = services.ops.vaultHasData(t.botId);
@@ -309,13 +342,20 @@ export const LIFECYCLE_COMMANDS: CommandSpec[] = [
         ctx.say(`${color.error}恢复数据失败: ${r.reason}`);
         return;
       }
-      ctx.say(hadData ? `${color.success}背包/装备恢复成功` : `${color.muted}无可恢复的背包/装备数据`);
+      ctx.say(
+        hadData
+          ? `${color.success}背包/装备恢复成功`
+          : `${color.muted}无可恢复的背包/装备数据`,
+      );
       const exp = t.record.experience;
-      if (exp.totalXp > 0) ctx.say(`${color.success}经验恢复成功 (Lv.${exp.level} 总经验 ${exp.totalXp})`);
+      if (exp.totalXp > 0)
+        ctx.say(
+          `${color.success}经验恢复成功 (Lv.${exp.level} 总经验 ${exp.totalXp})`,
+        );
       ctx.say(
         hadData || exp.totalXp > 0
           ? `${color.success}恢复完成！请检查假人 ${color.playerName}${name} ${color.success}的背包`
-          : `${color.error}未找到任何可恢复的数据`
+          : `${color.error}未找到任何可恢复的数据`,
       );
     },
   },

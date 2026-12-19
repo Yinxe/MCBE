@@ -7,8 +7,6 @@ import { color } from "@mc-toolchain/mod-common";
 import { ItemStorage } from "@mc-toolchain/nbt-data-storage";
 import { services } from "../Composition";
 import { Param, type CommandSpec } from "./CmdKit";
-import { TEST_DIMENSION, customDimensionFailure, restoreDefaultRules } from "../engine/Rig";
-import { tickingAreas } from "../engine/TickingAreas";
 import { breaker } from "../engine/Breaker";
 import { botOf, rayHit } from "../engine/Atomic";
 import { angler } from "../engine/Angler";
@@ -16,9 +14,16 @@ import { containerOps } from "../engine/ContainerOps";
 import { RegionScanner, spotScanner } from "../engine/Scanner";
 import { probeWorkChest, workChests } from "../engine/WorkChests";
 import { dimensionOf, readBlockIn } from "../engine/Atomic";
-import { FISH_DIAG_MAX_STANDS, FISH_SCAN_Y_RADIUS, WATER_BLOCK_IDS, fishFailureLabel } from "../domain/FishingSpot";
+import {
+  FISH_DIAG_MAX_STANDS,
+  FISH_SCAN_Y_RADIUS,
+  WATER_BLOCK_IDS,
+  fishFailureLabel,
+} from "../domain/FishingSpot";
 import { modeSpec } from "../domain/Catalog";
 import { CURRENT_RECORD_VERSION } from "../domain/RecordVersion";
+import { TEST_DIMENSION_ID } from "../domain/Compat";
+import { customDimensionFailure } from "../engine/Compat";
 import { dimensionFailureNotice } from "../domain/Compat";
 import { EQUIP_SLOT_NAMES, INVENTORY_SIZE } from "../domain/Record";
 import type { Vec3 } from "../domain/Coords";
@@ -54,20 +59,6 @@ function coordLine(p: Vec3): string {
 
 export const ADMIN_COMMANDS: CommandSpec[] = [
   {
-    name: "mp:fixrule",
-    description: "手动写回默认游戏规则（randomTickSpeed=1、昼夜交替开、生物生成开；无需作弊）",
-    usage: "mp:fixrule",
-    permission: "admin",
-    execute: (ctx) => {
-      const ok = restoreDefaultRules();
-      ctx.say(
-        ok
-          ? `${color.success}已写回默认游戏规则：randomTickSpeed=1、昼夜交替开、生物生成开`
-          : `${color.error}游戏规则写回失败（世界尚未就绪？），详见控制台日志`
-      );
-    },
-  },
-  {
     name: "mp:test",
     description: "传送到测试维度（默认 0 3 0，可指定坐标）",
     usage: "mp:test [坐标]",
@@ -76,102 +67,33 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
     execute: (ctx, a) => {
       let dimensionId: string;
       try {
-        dimensionId = world.getDimension(TEST_DIMENSION).id;
+        dimensionId = world.getDimension(TEST_DIMENSION_ID).id;
       } catch {
         // 刚探测即失败，取成因文案让管理员看到该升到哪个版本
         const failure = customDimensionFailure();
         const notice = failure
           ? dimensionFailureNotice(failure.kind, failure.detail)
-          : "测试维度不可用（未注册或加载失败）";
+          : "测试维度不可用（行为包 dimensions/ 声明缺失？）";
         ctx.say(`${color.error}${notice}`);
         return;
       }
       const loc = ctx.coord(a.location, { x: 0, y: 3, z: 0 });
       try {
         const r = services.ops.tpPlayerTo(ctx.player.name, loc, dimensionId);
-        ctx.say(r.ok ? `${color.success}已传送到测试维度 ${coordLine(loc)}` : `${color.error}传送失败: ${r.reason}`);
+        ctx.say(
+          r.ok
+            ? `${color.success}已传送到测试维度 ${coordLine(loc)}`
+            : `${color.error}传送失败: ${r.reason}`,
+        );
       } catch (e: any) {
         ctx.say(`${color.error}传送失败: ${e?.message ?? e}`);
       }
     },
   },
   {
-    name: "mp:chunkarea",
-    description: "常加载区域管理（add 圆档 半径1~8 缺省4 / remove / list）",
-    usage: "mp:chunkarea add <x> <y> <z> <name> [radius] | remove <name> | list",
-    permission: "admin",
-    args: [
-      { name: "action", type: Param.Enum, enum: ["add", "remove", "list"] },
-      // 后续位置槽保持 String：remove 只给名字，同一槽位无法既坐标又名字（引擎按位填参）
-      { name: "arg1", type: Param.String, optional: true },
-      { name: "arg2", type: Param.String, optional: true },
-      { name: "arg3", type: Param.String, optional: true },
-      { name: "arg4", type: Param.String, optional: true },
-      { name: "arg5", type: Param.String, optional: true },
-    ],
-    execute: async (ctx, a) => {
-      const action = String(a.action);
-      try {
-        if (action === "add") {
-          const [sx, sy, sz, areaName, sRadius] = [a.arg1, a.arg2, a.arg3, a.arg4, a.arg5] as (string | undefined)[];
-          if (sx === undefined || sy === undefined || sz === undefined || !areaName) {
-            ctx.say(
-              `${color.error}用法: /mp:chunkarea add <x> <y> <z> <name> [radius]  （即 tickingarea add circle <xyz> <radius 1~8 缺省4> <name>）`
-            );
-            return;
-          }
-          const [x, y, z] = [Number(sx), Number(sy), Number(sz)];
-          if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(z)) {
-            ctx.say(`${color.error}坐标必须为数字: ${sx} ${sy} ${sz}`);
-            return;
-          }
-          const radius = sRadius === undefined ? 4 : Number(sRadius);
-          if (!Number.isInteger(radius) || radius < 1 || radius > 8) {
-            ctx.say(`${color.error}半径需为 1~8 的整数（模拟4/6/8 常用档）: ${sRadius}`);
-            return;
-          }
-          const dim = ctx.player.dimension;
-          const res = tickingAreas.ensureManual(String(areaName), dim.id, { x, y, z }, radius);
-          ctx.say(
-            res.ok
-              ? `${color.success}已创建模拟${radius}常加载区域 ${color.playerName}${areaName}${color.success} @ ${dim.id} ${Math.floor(x)} ${Math.floor(y)} ${Math.floor(z)}（tickingarea add circle r=${radius}）`
-              : `${color.error}创建常加载区域失败: ${res.reason}`
-          );
-        } else if (action === "remove") {
-          const areaName = (a.arg1 ?? a.arg4) as string | undefined;
-          if (!areaName) {
-            ctx.say(`${color.error}用法: /mp:chunkarea remove <name>  （等价 tickingarea remove <name>）`);
-            return;
-          }
-          const ok = tickingAreas.release(`mpm:${areaName}`, ctx.player.dimension.id);
-          ctx.say(
-            ok
-              ? `${color.success}已移除常加载区域 ${color.playerName}${areaName}${color.success}（等价 tickingarea remove）`
-              : `${color.error}移除常加载区域失败: 区域不存在或卸载被拒`
-          );
-        } else {
-          const areas = world.tickingAreaManager.getAllTickingAreas();
-          if (areas.length === 0) {
-            ctx.say(`${color.muted}当前无本模组常加载区域（仅显示本包 TickingAreaManager 区域）`);
-            return;
-          }
-          const lines = [`${color.success}本模组常加载区域 (${areas.length}):\n`];
-          for (const ar of areas) {
-            const bb = ar.boundingBox;
-            lines.push(
-              `${color.playerName}${ar.identifier}${color.muted} @ ${ar.dimension.id} ${bb.min.x},${bb.min.z}~${bb.max.x},${bb.max.z} ${ar.isFullyLoaded ? color.success + "已加载" : color.warn + "加载中"}`
-            );
-          }
-          ctx.say(lines.join("\n"));
-        }
-      } catch (e: any) {
-        ctx.say(`${color.error}常加载操作失败: ${e?.message ?? e}`);
-      }
-    },
-  },
-  {
     name: "mp:breakblock",
-    description: "让假人一次性破坏一个方块（无坐标=视线方向方块；带坐标=指定方块）",
+    description:
+      "让假人一次性破坏一个方块（无坐标=视线方向方块；带坐标=指定方块）",
     usage: "mp:breakblock <假人> [坐标]",
     permission: "admin",
     args: [
@@ -189,24 +111,35 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         const entityId = services.runtime.session(botId)?.entityId;
         const bot = botOf(botId, entityId ?? undefined);
         if (!bot) {
-          ctx.say(`${color.error}假人 ${color.playerName}${record.name}${color.error} 不在线`);
+          ctx.say(
+            `${color.error}假人 ${color.playerName}${record.name}${color.error} 不在线`,
+          );
           return;
         }
         const hit = rayHit(bot, BREAK_DISTANCE);
         if (!hit) {
-          ctx.say(`${color.warn}${record.name} 视线方向 ${BREAK_DISTANCE} 格内没有可破坏方块`);
+          ctx.say(
+            `${color.warn}${record.name} 视线方向 ${BREAK_DISTANCE} 格内没有可破坏方块`,
+          );
           return;
         }
         target = hit.location;
       }
       ctx.say(
-        `${color.muted}开始破坏：${color.playerName}${record.name}${color.muted} → (${Math.floor(target.x)}, ${Math.floor(target.y)}, ${Math.floor(target.z)})`
+        `${color.muted}开始破坏：${color.playerName}${record.name}${color.muted} → (${Math.floor(target.x)}, ${Math.floor(target.y)}, ${Math.floor(target.z)})`,
       );
       try {
-        const result = await breaker.breakAt(botId, target, { maxDistance: BREAK_DISTANCE, skipLook: false });
-        ctx.say(`${color.accent}[模拟玩家][破坏] ${color.playerName}${record.name} ${resultLabel(result)}`);
+        const result = await breaker.breakAt(botId, target, {
+          maxDistance: BREAK_DISTANCE,
+          skipLook: false,
+        });
+        ctx.say(
+          `${color.accent}[模拟玩家][破坏] ${color.playerName}${record.name} ${resultLabel(result)}`,
+        );
       } catch (e: any) {
-        ctx.say(`${color.error}[模拟玩家][破坏] ${record.name} 流程异常: ${e?.message ?? e}`);
+        ctx.say(
+          `${color.error}[模拟玩家][破坏] ${record.name} 流程异常: ${e?.message ?? e}`,
+        );
       }
     },
   },
@@ -230,17 +163,22 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       ];
       const binding = services.vault.getBinding(botId);
       if (!binding) {
-        lines.push(`${color.muted}未绑定任何存储槽位（绑定表不存在）——从未保存过物品`);
+        lines.push(
+          `${color.muted}未绑定任何存储槽位（绑定表不存在）——从未保存过物品`,
+        );
       } else {
         lines.push(`${color.muted}存储区域: ${color.info}${binding.regionId}`);
         // 区块态与滞留项分别报出：区分"读不到"与"没存过"
         lines.push(
           services.ops.vaultReadable(botId)
             ? `${color.muted}区块状态: ${color.success}可读可写`
-            : `${color.muted}区块状态: ${color.error}未加载（上线/回收会改期，物品暂存内存）`
+            : `${color.muted}区块状态: ${color.error}未加载（上线/回收会改期，物品暂存内存）`,
         );
-        const pending = services.ops.pendingExportList().find((p) => p.botId === botId);
-        if (pending) lines.push(`${color.error}滞留导出: ${pending.items} 件待补写`);
+        const pending = services.ops
+          .pendingExportList()
+          .find((p) => p.botId === botId);
+        if (pending)
+          lines.push(`${color.error}滞留导出: ${pending.items} 件待补写`);
         const inv = services.vault.readInventory(botId);
         lines.push(`${color.muted}━━ 背包绑定（${INVENTORY_SIZE} 格） ━━`);
         for (let i = 0; i < INVENTORY_SIZE; i++) {
@@ -251,7 +189,7 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
           } else {
             const actual = inv?.[i];
             lines.push(
-              ` ${color.muted}${label}: ${color.accent}slot#${sid} ${color.muted}→ ${actual ? `${color.info}${itemDesc(actual)}` : `${color.darkGray}[占位/空]`}`
+              ` ${color.muted}${label}: ${color.accent}slot#${sid} ${color.muted}→ ${actual ? `${color.info}${itemDesc(actual)}` : `${color.darkGray}[占位/空]`}`,
             );
           }
         }
@@ -264,7 +202,7 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
           } else {
             const actual = equip?.[slot];
             lines.push(
-              ` ${color.muted}${slot}: ${color.accent}slot#${sid} ${color.muted}→ ${actual ? `${color.info}${itemDesc(actual)}` : `${color.darkGray}[占位/空]`}`
+              ` ${color.muted}${slot}: ${color.accent}slot#${sid} ${color.muted}→ ${actual ? `${color.info}${itemDesc(actual)}` : `${color.darkGray}[占位/空]`}`,
             );
           }
         }
@@ -273,10 +211,12 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       try {
         const stats = ItemStorage.totalStats();
         lines.push(
-          ` ${color.muted}区域数: ${color.info}${stats.regionCount} ${color.muted}容量: ${color.info}${stats.totalCapacity} ${color.muted}已用: ${color.info}${stats.totalUsed}`
+          ` ${color.muted}区域数: ${color.info}${stats.regionCount} ${color.muted}容量: ${color.info}${stats.totalCapacity} ${color.muted}已用: ${color.info}${stats.totalUsed}`,
         );
       } catch (e: any) {
-        lines.push(`${color.muted}存储区域统计失败: ${color.error}${e?.message ?? e}`);
+        lines.push(
+          `${color.muted}存储区域统计失败: ${color.error}${e?.message ?? e}`,
+        );
       }
       lines.push(`${color.gold}============================`);
       for (const l of lines) ctx.say(l);
@@ -284,7 +224,8 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
   },
   {
     name: "mp:fishstore",
-    description: "自动存入容器：把箱子登记并绑定给假人（之后渔获自动搬入，含搬运特效）；clear 解除",
+    description:
+      "自动存入容器：把箱子登记并绑定给假人（之后渔获自动搬入，含搬运特效）；clear 解除",
     usage: "mp:fishstore <假人> [坐标] | mp:fishstore <假人> clear",
     permission: "admin",
     args: [
@@ -295,7 +236,8 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
     execute: (ctx, a) => {
       const raw = String(a.bot ?? "").trim();
       const botId = services.runtime.findBotIdByName(raw);
-      const record = botId === undefined ? undefined : services.runtime.record(botId);
+      const record =
+        botId === undefined ? undefined : services.runtime.record(botId);
       if (!record) {
         ctx.say(`${color.error}未找到假人「${raw}」的记录`);
         return;
@@ -309,7 +251,7 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         ctx.say(
           ok
             ? `${color.success}已解除自动存入：${color.playerName}${record.name}${color.success}（不再自动搬渔获）`
-            : `${color.error}保存失败，未解除`
+            : `${color.error}保存失败，未解除`,
         );
         return;
       }
@@ -320,24 +262,30 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         ctx.say(
           probe.status === "not-chest"
             ? `${color.error}这个位置不是普通木头箱子（木桶 / 陷阱箱不能当工作箱）`
-            : `${color.error}箱子所在区块读不到，请靠近箱子后再试`
+            : `${color.error}箱子所在区块读不到，请靠近箱子后再试`,
         );
         return;
       }
       const prev = workChests.get(probe.chestId);
-      workChests.upsert({ id: probe.chestId, dimId, origin: probe.origin, name: prev?.name ?? "" });
+      workChests.upsert({
+        id: probe.chestId,
+        dimId,
+        origin: probe.origin,
+        name: prev?.name ?? "",
+      });
       record.workChestId = probe.chestId;
       const ok = services.saveGate.saveRecord(record);
       ctx.say(
         ok
           ? `${color.success}已设置自动存入：${color.playerName}${record.name}${color.success} → 箱子 ${color.info}${probe.origin.x},${probe.origin.y},${probe.origin.z}${color.success}（渔获会自动搬入）`
-          : `${color.error}保存失败，未设置`
+          : `${color.error}保存失败，未设置`,
       );
     },
   },
   {
     name: "mp:fishlock",
-    description: "固定钓点：锁定假人下次选中的钓点（之后不再自动换点）；clear 解除固定",
+    description:
+      "固定钓点：锁定假人下次选中的钓点（之后不再自动换点）；clear 解除固定",
     usage: "mp:fishlock <假人> [clear]",
     permission: "admin",
     args: [
@@ -347,7 +295,8 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
     execute: (ctx, a) => {
       const raw = String(a.bot ?? "").trim();
       const botId = services.runtime.findBotIdByName(raw);
-      const record = botId === undefined ? undefined : services.runtime.record(botId);
+      const record =
+        botId === undefined ? undefined : services.runtime.record(botId);
       if (!record) {
         ctx.say(`${color.error}未找到假人「${raw}」的记录`);
         return;
@@ -362,7 +311,7 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         ctx.say(
           ok
             ? `${color.success}已解除固定钓点：${color.playerName}${record.name}${color.success}（恢复自动选点）`
-            : `${color.error}保存失败，固定钓点未解除`
+            : `${color.error}保存失败，固定钓点未解除`,
         );
         return;
       }
@@ -371,7 +320,7 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       ctx.say(
         ok
           ? `${color.success}已请求固定钓点：${color.playerName}${record.name}${color.success} —— 假人下次选到钓点时会自动固定（解除：${color.info}/mp:fishlock ${record.name} clear${color.success}）`
-          : `${color.error}保存失败，请求未写入`
+          : `${color.error}保存失败，请求未写入`,
       );
     },
   },
@@ -389,7 +338,9 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       const radius = Number.isFinite(rawR) ? Math.max(1, Math.floor(rawR)) : 16;
       const center = ctx.coord(a.location, ctx.player.location);
       const dimId = ctx.player.dimension.id;
-      ctx.say(`${color.muted}[模拟玩家][钓鱼] 开始搜索钓鱼点（半径 ${color.info}${radius}${color.muted}）…`);
+      ctx.say(
+        `${color.muted}[模拟玩家][钓鱼] 开始搜索钓鱼点（半径 ${color.info}${radius}${color.muted}）…`,
+      );
       const rect = {
         min: {
           x: Math.floor(center.x) - radius,
@@ -408,14 +359,21 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         const water: Vec3[] = [];
         const report = (): void => {
           if (!scanner.ok) {
-            ctx.say(`${color.error}未找到钓鱼点：水面采集失败（区块未加载？半径过大？），缩小半径或进加载区后重试`);
+            ctx.say(
+              `${color.error}未找到钓鱼点：水面采集失败（区块未加载？半径过大？），缩小半径或进加载区后重试`,
+            );
             return;
           }
           if (water.length === 0) {
             ctx.say(`${color.error}未找到钓鱼点：范围内没有水面`);
             return;
           }
-          const spots = spotScanner.composeSpots(dimId, water, center, FISH_DIAG_MAX_STANDS);
+          const spots = spotScanner.composeSpots(
+            dimId,
+            water,
+            center,
+            FISH_DIAG_MAX_STANDS,
+          );
           if (spots.length === 0) {
             ctx.say(`${color.error}未找到钓鱼点：有水面但没有满足条件的钓鱼点`);
             return;
@@ -425,18 +383,27 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
           ];
           for (let i = 0; i < Math.min(10, spots.length); i++) {
             const s = spots[i];
-            const dist = Math.round(Math.hypot(s.stand.x - center.x, s.stand.y - center.y, s.stand.z - center.z));
-            lines.push(
-              `${color.muted}${i + 1}. ${color.playerName}站立(${s.stand.x}, ${s.stand.y}, ${s.stand.z})${color.muted} 距离${dist} ${color.accent}${s.aim.level}星`
+            const dist = Math.round(
+              Math.hypot(
+                s.stand.x - center.x,
+                s.stand.y - center.y,
+                s.stand.z - center.z,
+              ),
             );
             lines.push(
-              `${color.muted}    支撑(${s.stand.x}, ${s.stand.y - 1}, ${s.stand.z}) 瞄准(${s.aim.target.x}, ${s.aim.target.y}, ${s.aim.target.z})`
+              `${color.muted}${i + 1}. ${color.playerName}站立(${s.stand.x}, ${s.stand.y}, ${s.stand.z})${color.muted} 距离${dist} ${color.accent}${s.aim.level}星`,
             );
             lines.push(
-              `${color.muted}    水面: ${waterListLabel(dimId, { x: s.stand.x, y: s.stand.y - 1, z: s.stand.z })}`
+              `${color.muted}    支撑(${s.stand.x}, ${s.stand.y - 1}, ${s.stand.z}) 瞄准(${s.aim.target.x}, ${s.aim.target.y}, ${s.aim.target.z})`,
+            );
+            lines.push(
+              `${color.muted}    水面: ${waterListLabel(dimId, { x: s.stand.x, y: s.stand.y - 1, z: s.stand.z })}`,
             );
           }
-          if (spots.length > 10) lines.push(`${color.muted}…共 ${spots.length} 个（按星级+距离排序）`);
+          if (spots.length > 10)
+            lines.push(
+              `${color.muted}…共 ${spots.length} 个（按星级+距离排序）`,
+            );
           ctx.say(lines.join("\n"));
         };
         const stepScan = (): void => {
@@ -466,18 +433,22 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       // 测试命令只查记录存在，不做归属守卫
       const botId = services.runtime.findBotIdByName(botName);
       if (botId === undefined) {
-        ctx.say(`${color.error}未找到假人 ${color.playerName}${botName}${color.error} 的记录`);
+        ctx.say(
+          `${color.error}未找到假人 ${color.playerName}${botName}${color.error} 的记录`,
+        );
         return;
       }
       // 在位能力与本诊断争用同一钓竿，先拒绝执行
       const activeCap = services.runtime.session(botId)?.capability;
       if (activeCap) {
         ctx.say(
-          `${color.error}假人 ${color.playerName}${botName}${color.error} 正在运行「${modeSpec(activeCap.mode).label}」，请先切回空闲再执行钓鱼诊断`
+          `${color.error}假人 ${color.playerName}${botName}${color.error} 正在运行「${modeSpec(activeCap.mode).label}」，请先切回空闲再执行钓鱼诊断`,
         );
         return;
       }
-      ctx.say(`${color.muted}开始钓鱼：${color.playerName}${botName}${color.muted}（抛竿中…）`);
+      ctx.say(
+        `${color.muted}开始钓鱼：${color.playerName}${botName}${color.muted}（抛竿中…）`,
+      );
       try {
         const outcome = await angler.fishOnce(botId);
         const detail =
@@ -486,9 +457,13 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
             : outcome.result === "timeout"
               ? `${color.warn}等待 45 秒无鱼上钩，超时收竿`
               : `${color.error}钓鱼失败：${fishFailureLabel(outcome.reason)}`;
-        ctx.say(`${color.accent}[模拟玩家][钓鱼] ${color.playerName}${botName} ${detail}`);
+        ctx.say(
+          `${color.accent}[模拟玩家][钓鱼] ${color.playerName}${botName} ${detail}`,
+        );
       } catch (e: any) {
-        ctx.say(`${color.error}[模拟玩家][钓鱼] ${botName} 流程异常: ${e?.message ?? e}`);
+        ctx.say(
+          `${color.error}[模拟玩家][钓鱼] ${botName} 流程异常: ${e?.message ?? e}`,
+        );
       }
     },
   },
@@ -505,23 +480,36 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       const botName = String(a.name ?? "").trim();
       const botId = services.runtime.findBotIdByName(botName);
       if (botId === undefined) {
-        ctx.say(`${color.error}未找到假人 ${color.playerName}${botName}${color.error} 的记录`);
+        ctx.say(
+          `${color.error}未找到假人 ${color.playerName}${botName}${color.error} 的记录`,
+        );
         return;
       }
       const raw = ctx.coord(a.location, ctx.player.location);
-      const pos: Vec3 = { x: Math.floor(raw.x), y: Math.floor(raw.y), z: Math.floor(raw.z) };
+      const pos: Vec3 = {
+        x: Math.floor(raw.x),
+        y: Math.floor(raw.y),
+        z: Math.floor(raw.z),
+      };
       ctx.say(
-        `${color.muted}容器互换开始：${color.playerName}${botName}${color.muted} ↔ (${pos.x}, ${pos.y}, ${pos.z})`
+        `${color.muted}容器互换开始：${color.playerName}${botName}${color.muted} ↔ (${pos.x}, ${pos.y}, ${pos.z})`,
       );
       try {
-        const result = await containerOps.swapSlots(botId, ctx.player.dimension.id, pos, SWAP_SLOTS);
+        const result = await containerOps.swapSlots(
+          botId,
+          ctx.player.dimension.id,
+          pos,
+          SWAP_SLOTS,
+        );
         ctx.say(
           result === "ok"
             ? `${color.accent}[模拟玩家][容器] ${color.success}${botName} 与容器互换 ${SWAP_SLOTS} 格完成`
-            : `${color.error}[模拟玩家][容器] ${botName} 互换失败：${containerResultLabel(result)}`
+            : `${color.error}[模拟玩家][容器] ${botName} 互换失败：${containerResultLabel(result)}`,
         );
       } catch (e: any) {
-        ctx.say(`${color.error}[模拟玩家][容器] ${botName} 互换异常: ${e?.message ?? e}`);
+        ctx.say(
+          `${color.error}[模拟玩家][容器] ${botName} 互换异常: ${e?.message ?? e}`,
+        );
       }
     },
   },
@@ -547,7 +535,10 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       }
 
       const legacyTouched =
-        rep.found > 0 || rep.configMigrated || rep.sweptItemKeys > 0 || rep.itemSlots.pending > 0;
+        rep.found > 0 ||
+        rep.configMigrated ||
+        rep.sweptItemKeys > 0 ||
+        rep.itemSlots.pending > 0;
       const recordTouched =
         boot.report.migrated.length > 0 ||
         boot.report.failed.length > 0 ||
@@ -555,37 +546,54 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
         boot.report.backupFailed.length > 0;
 
       if (!legacyTouched && !recordTouched) {
-        ctx.say(`${color.muted}[迁移] 无记录可迁：未检出旧包数据，记录已全部是当前结构 v${CURRENT_RECORD_VERSION}`);
+        ctx.say(
+          `${color.muted}[迁移] 无记录可迁：未检出旧包数据，记录已全部是当前结构 v${CURRENT_RECORD_VERSION}`,
+        );
         return;
       }
 
       // ── 第一段：旧包键空间导入 ──
       if (legacyTouched) {
         // 会话中途建档：迁出记录直接挂入内存（与重启对账路互不依赖）
-        for (const m of rep.migrated) services.runtime.records.set(m.botId, m.record);
-        if (rep.configMigrated) services.runtime.config = services.saveGate.loadConfig(); // 迁入配置即时生效
+        for (const m of rep.migrated)
+          services.runtime.records.set(m.botId, m.record);
+        if (rep.configMigrated)
+          services.runtime.config = services.saveGate.loadConfig(); // 迁入配置即时生效
         ctx.say(
           `${color.accent}[迁移·旧包] 检出旧记录 ${rep.found}：${color.success}迁入 ${rep.migrated.length}` +
-            (rep.skipped.length > 0 ? `${color.muted} 跳过 ${rep.skipped.length}` : "") +
-            (rep.failures.length > 0 ? `${color.error} 失败 ${rep.failures.length}` : "") +
-            (rep.itemSlots.migrated > 0 || rep.itemSlots.dropped > 0 || rep.sweptItemKeys > 0
+            (rep.skipped.length > 0
+              ? `${color.muted} 跳过 ${rep.skipped.length}`
+              : "") +
+            (rep.failures.length > 0
+              ? `${color.error} 失败 ${rep.failures.length}`
+              : "") +
+            (rep.itemSlots.migrated > 0 ||
+            rep.itemSlots.dropped > 0 ||
+            rep.sweptItemKeys > 0
               ? `${color.muted}｜旧物品迁入 ${rep.itemSlots.migrated} 格（坏数据弃 ${rep.itemSlots.dropped}、残留清扫 ${rep.sweptItemKeys}）`
               : "") +
             (rep.itemSlots.pending > 0
               ? `${color.warn}｜旧物品 ${rep.itemSlots.pending} 格原样保留（当前版本读不到测试维度仓，升级后重启再迁）`
               : "") +
-            (rep.configMigrated ? `${color.muted}｜全局配置已迁入 mp:config` : "")
+            (rep.configMigrated
+              ? `${color.muted}｜全局配置已迁入 mp:config`
+              : ""),
         );
-        for (const n of rep.configNotices) ctx.say(` ${color.warn}· 配置: ${n}`);
+        for (const n of rep.configNotices)
+          ctx.say(` ${color.warn}· 配置: ${n}`);
         for (const m of rep.migrated) {
           ctx.say(
             ` ${color.success}✔ ${color.playerName}${m.name}${color.muted} → bot#${m.botId}` +
-              (m.record.declaredOnline ? "（声明在线，/mp:online 逐个上线）" : "")
+              (m.record.declaredOnline
+                ? "（声明在线，/mp:online 逐个上线）"
+                : ""),
           );
           for (const n of m.notices) ctx.say(`    ${color.warn}· ${n}`);
         }
-        for (const s of rep.skipped) ctx.say(` ${color.muted}⏭ ${s}（v2 已存在，幂等跳过）`);
-        for (const f of rep.failures) ctx.say(` ${color.error}✘ ${f.legacyName}: ${f.error}（保留旧键）`);
+        for (const s of rep.skipped)
+          ctx.say(` ${color.muted}⏭ ${s}（v2 已存在，幂等跳过）`);
+        for (const f of rep.failures)
+          ctx.say(` ${color.error}✘ ${f.legacyName}: ${f.error}（保留旧键）`);
       } else {
         ctx.say(`${color.muted}[迁移·旧包] 未检出旧包数据，跳过`);
       }
@@ -593,15 +601,28 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
       // ── 第二段：记录结构版本迁移 ──
       ctx.say(
         `${color.accent}[迁移·记录] 当前结构 v${CURRENT_RECORD_VERSION}：${color.success}迁入 ${boot.report.migrated.length}` +
-          (boot.report.failed.length > 0 ? `${color.error} 失败 ${boot.report.failed.length}` : "") +
-          (boot.report.tooNew.length > 0 ? `${color.warn} 过新跳过 ${boot.report.tooNew.length}` : "") +
-          (boot.report.backupFailed.length > 0 ? `${color.warn} 备份失败 ${boot.report.backupFailed.length}` : "")
+          (boot.report.failed.length > 0
+            ? `${color.error} 失败 ${boot.report.failed.length}`
+            : "") +
+          (boot.report.tooNew.length > 0
+            ? `${color.warn} 过新跳过 ${boot.report.tooNew.length}`
+            : "") +
+          (boot.report.backupFailed.length > 0
+            ? `${color.warn} 备份失败 ${boot.report.backupFailed.length}`
+            : ""),
       );
-      for (const m of boot.report.migrated) ctx.say(` ${color.success}✔ bot#${m.botId} v${m.from} → v${CURRENT_RECORD_VERSION}`);
-      for (const f of boot.report.failed) ctx.say(` ${color.error}✘ bot#${f.botId}: ${f.reason}（原文保留）`);
+      for (const m of boot.report.migrated)
+        ctx.say(
+          ` ${color.success}✔ bot#${m.botId} v${m.from} → v${CURRENT_RECORD_VERSION}`,
+        );
+      for (const f of boot.report.failed)
+        ctx.say(` ${color.error}✘ bot#${f.botId}: ${f.reason}（原文保留）`);
       for (const n of boot.report.tooNew)
-        ctx.say(` ${color.muted}⏭ bot#${n.botId} v${n.version} 高于当前支持（原文保留，未改写）`);
-      for (const b of boot.report.backupFailed) ctx.say(` ${color.warn}· bot#${b.botId} 备份失败: ${b.reason}`);
+        ctx.say(
+          ` ${color.muted}⏭ bot#${n.botId} v${n.version} 高于当前支持（原文保留，未改写）`,
+        );
+      for (const b of boot.report.backupFailed)
+        ctx.say(` ${color.warn}· bot#${b.botId} 备份失败: ${b.reason}`);
     },
   },
 ];
@@ -609,7 +630,9 @@ export const ADMIN_COMMANDS: CommandSpec[] = [
 /** 容器互换测试的格子数上限（容器可能只有 27 格，取小者） */
 const SWAP_SLOTS = 27;
 
-function containerResultLabel(result: "offline" | "not-container" | "unreadable"): string {
+function containerResultLabel(
+  result: "offline" | "not-container" | "unreadable",
+): string {
   switch (result) {
     case "offline":
       return "假人不在线";
@@ -641,7 +664,8 @@ function waterListLabel(dimId: string, stand: Vec3): string {
         }
       }
     }
-    if (total > 0) return `${shown.join("  ")}${total > 4 ? ` …×${total}` : ""}`;
+    if (total > 0)
+      return `${shown.join("  ")}${total > 4 ? ` …×${total}` : ""}`;
   }
   return `${color.muted}（邻域水面不可读）`;
 }

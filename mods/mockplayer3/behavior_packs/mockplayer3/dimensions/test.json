@@ -1,0 +1,17 @@
+{
+  "format_version": "1.21.60",
+  "minecraft:dimension": {
+    "description": {
+      "identifier": "mockplayer:test"
+    },
+    "components": {
+      "minecraft:generation": {
+        "generator_type": "void"
+      },
+      "minecraft:dimension_bounds": {
+        "min": -64,
+        "max": 320
+      }
+    }
+  }
+}

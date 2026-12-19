@@ -8,6 +8,7 @@
 import { Player, world } from "@minecraft/server";
 import type { Block, Entity, ItemStack } from "@minecraft/server";
 import { BOT_MARKER_TAG } from "../domain/Record";
+import { TICKING_TAG } from "../domain/Ticking";
 import { itemEnchantments } from "./Atomic";
 import { isBridgeTrackedEntity } from "./ProjectileTracker";
 
@@ -16,7 +17,11 @@ export interface BridgeHandlers {
    * 实体句柄经 EntityGateway.byId 在同一 tick 内回取（死亡窗口仍可读） */
   onEntityDie?(entityId: string, entityName: string): void;
   /** playerSpawn after：initialSpawn=true 时库存尚未就绪（F-05） */
-  onPlayerSpawn?(entityId: string, playerName: string, initialSpawn: boolean): void;
+  onPlayerSpawn?(
+    entityId: string,
+    playerName: string,
+    initialSpawn: boolean,
+  ): void;
   /** playerLeave after：名字+离开时实体 id（供反查/幽灵过滤）；真实玩家也转发（联动下线需要） */
   onPlayerLeave?(playerName: string, playerId: string): void;
   /** playerJoin after：同样只有名字——实体重解析走 EntityGateway（F-05） */
@@ -33,13 +38,39 @@ export interface BridgeHandlers {
   onBotInventoryChanged?(
     botName: string,
     slot: number,
-    item?: { typeId: string; amount: number; enchantments: { id: string; level: number }[] }
+    item?: {
+      typeId: string;
+      amount: number;
+      enchantments: { id: string; level: number }[];
+    },
   ): void;
   /**
    * 假人受伤 after（entityHurt 假人限定降噪）：装备耐久复查落盘的触发源
    * （掉血未判也算——护甲吸收同样耗耐久）。
    */
   onBotHurt?(botName: string): void;
+  /**
+   * 假人生命值变化 after（假人限定降噪）。
+   *
+   * 与「受伤」并列作为**零延迟位移信号**：击退可能在一次回调内把假人推出加载区，
+   * 只靠心跳会让它在不被 tick 的区块里待满一个周期。两者都只上达名字，
+   * 位置检查在应用层做（桥不读记录、不碰加载）。
+   */
+  onBotHealthChanged?(botName: string): void;
+  /**
+   * 假人跨维度 after（假人限定降噪）。
+   *
+   * 引擎传送门不会走本模组的传送封装，维度切换后必须立刻检查一次位置，
+   * 才能把留在旧维度的 ticking 搬过来。
+   */
+  onBotDimensionChanged?(botName: string): void;
+  /**
+   * 实体进入世界 after（ticking 迟到清理通道）。
+   *
+   * 只转发带 ticking 标记的实体：区块按需加载，一只残留 ticking 可能在启动枚举很久之后
+   * 才进入世界，而它自己撑着的区块在它进入世界后才开始加载——错过这个钩子就没有第二次机会。
+   */
+  onTickingLoaded?(entityId: string): void;
   /**
    * 假人获得状态效果 after（假人限定桥内降噪——effectAdd 全站实体高频，
    * 真人/怪物不转发）。typeId/amplifier 纯数据上达，分流归应用层。
@@ -55,7 +86,11 @@ export interface BridgeHandlers {
    * 交互不截获不转发）：只报数据，站立/潜行分流与表单由 interface 在
    * system.run 内重读判定（F-11：before 回调内不能开表单）。
    */
-  onBotInteract?(viewerName: string, botName: string, heldTypeId?: string): void;
+  onBotInteract?(
+    viewerName: string,
+    botName: string,
+    heldTypeId?: string,
+  ): void;
   /**
    * 假人点击方块 before（假人限定桥内降噪，真人点击一律不参与本判定）：
    * 返回 true = 取消这次点击（误点拦截）。须同步给结论——消费方只读配置与
@@ -122,7 +157,11 @@ export function installBridges(handlers: BridgeHandlers): () => void {
     // 真人进场无需转发（联动下线走 playerLeave，无自动上线征询）
     if (!isBotEntity(event.player)) return;
     try {
-      handlers.onPlayerSpawn?.(event.player.id, event.player.name, event.initialSpawn);
+      handlers.onPlayerSpawn?.(
+        event.player.id,
+        event.player.name,
+        event.initialSpawn,
+      );
     } catch (e: any) {
       console.error(`[mockplayer3] 出生对账异常: ${e?.message ?? e}`);
     }
@@ -164,25 +203,43 @@ export function installBridges(handlers: BridgeHandlers): () => void {
     }
   };
 
-  const onInvChange = (event: { player: Player; slot: number; itemStack?: ItemStack }): void => {
+  const onInvChange = (event: {
+    player: Player;
+    slot: number;
+    itemStack?: ItemStack;
+  }): void => {
     try {
       if (!isBotEntity(event.player)) return;
       const stack = event.itemStack;
       handlers.onBotInventoryChanged?.(
         event.player.name,
         event.slot,
-        stack ? { typeId: stack.typeId, amount: stack.amount, enchantments: itemEnchantments(stack) } : undefined
+        stack
+          ? {
+              typeId: stack.typeId,
+              amount: stack.amount,
+              enchantments: itemEnchantments(stack),
+            }
+          : undefined,
       );
     } catch (e: any) {
       console.error(`[mockplayer3] 库存变更对账异常: ${e?.message ?? e}`);
     }
   };
 
-  const onEffectAdd = (event: { effect: { typeId: string; amplifier: number }; entity: Entity }): void => {
+  const onEffectAdd = (event: {
+    effect: { typeId: string; amplifier: number };
+    entity: Entity;
+  }): void => {
     try {
       // 2.8.0 Entity 面无 name——判定方式同死亡桥：instanceof 收窄
-      if (!(event.entity instanceof Player) || !isBotEntity(event.entity)) return;
-      handlers.onBotEffectAdded?.(event.entity.name, event.effect?.typeId ?? "", event.effect?.amplifier ?? 0);
+      if (!(event.entity instanceof Player) || !isBotEntity(event.entity))
+        return;
+      handlers.onBotEffectAdded?.(
+        event.entity.name,
+        event.effect?.typeId ?? "",
+        event.effect?.amplifier ?? 0,
+      );
     } catch (e: any) {
       console.error(`[mockplayer3] 效果对账异常: ${e?.message ?? e}`);
     }
@@ -191,18 +248,59 @@ export function installBridges(handlers: BridgeHandlers): () => void {
   const onHurt = (event: { hurtEntity: Entity }): void => {
     try {
       // 假人受伤限定（instanceof 收窄同死亡桥）——真人/怪物不转发
-      if (!(event.hurtEntity instanceof Player) || !isBotEntity(event.hurtEntity)) return;
+      if (
+        !(event.hurtEntity instanceof Player) ||
+        !isBotEntity(event.hurtEntity)
+      )
+        return;
       handlers.onBotHurt?.(event.hurtEntity.name);
     } catch (e: any) {
       console.error(`[mockplayer3] 受伤对账异常: ${e?.message ?? e}`);
     }
   };
 
-  const onItemUse = (event: { source: Player; itemStack?: ItemStack }): void => {
+  const onHealthChanged = (event: { entity: Entity }): void => {
+    try {
+      // 假人限定（instanceof 收窄同死亡桥）——真人/怪物不转发
+      if (!(event.entity instanceof Player) || !isBotEntity(event.entity))
+        return;
+      handlers.onBotHealthChanged?.(event.entity.name);
+    } catch (e: any) {
+      console.error(`[mockplayer3] 血量变化对账异常: ${e?.message ?? e}`);
+    }
+  };
+
+  const onDimensionChanged = (event: { player: Player }): void => {
+    try {
+      if (!isBotEntity(event.player)) return;
+      handlers.onBotDimensionChanged?.(event.player.name);
+    } catch (e: any) {
+      console.error(`[mockplayer3] 维度切换对账异常: ${e?.message ?? e}`);
+    }
+  };
+
+  const onTickingLoad = (event: { entity: Entity }): void => {
+    try {
+      // 桥内先筛掉绝大多数：只认 ticking 的标记标签（不是玩家、也不是假人）
+      const tags = event.entity.getTags();
+      if (!tags.includes(TICKING_TAG)) return;
+      handlers.onTickingLoaded?.(event.entity.id);
+    } catch {
+      // 实体瞬态失效：跳过
+    }
+  };
+
+  const onItemUse = (event: {
+    source: Player;
+    itemStack?: ItemStack;
+  }): void => {
     try {
       // 假人自身使用物品不触发菜单
       if (isBotEntity(event.source)) return;
-      handlers.onRealPlayerItemUse?.(event.source.name, event.itemStack?.typeId ?? "");
+      handlers.onRealPlayerItemUse?.(
+        event.source.name,
+        event.itemStack?.typeId ?? "",
+      );
     } catch (e: any) {
       console.error(`[mockplayer3] 信物对账异常: ${e?.message ?? e}`);
     }
@@ -217,7 +315,11 @@ export function installBridges(handlers: BridgeHandlers): () => void {
   }): void => {
     try {
       if (isBotEntity(event.player)) {
-        if (handlers.onBotBlockClick?.(event.player.name, event.block.typeId) === true) event.cancel = true;
+        if (
+          handlers.onBotBlockClick?.(event.player.name, event.block.typeId) ===
+          true
+        )
+          event.cancel = true;
         return;
       }
       // 真人通道：本次交互实际使用的物品与潜行态在回调内同步读——before 事件自带
@@ -263,13 +365,19 @@ export function installBridges(handlers: BridgeHandlers): () => void {
     try {
       // 2.8.0 Entity 面无 name——instanceof Player 收窄后读（同死亡桥）
       const target = event.target;
+      // **ticking 天然被排除**：它不是 Player，也没有 BOT_MARKER_TAG，因此本入口对它不生效——
+      // 玩家右键 ticking 打开的是它自己的容器，而不是假人菜单（规格「ticking 交互不打开假人菜单」）
       if (!(target instanceof Player) || !isBotEntity(target)) return;
       if (isBotEntity(event.player)) return; // 假人自身交互（攻击/作业）不截获不转发
       event.cancel = true;
       // ⚠️ 手持物一律取 before 事件自带的 itemStack（v2 线就是这么判羽毛的，实测可靠）。
       // 不要在这里读背包组件：本回调处于 restricted-execution mode，读组件会抛错并被
       // 降级成空串——那正是"拿羽毛点假人却开了假人面板"的成因。
-      handlers.onBotInteract?.(event.player.name, target.name, event.itemStack?.typeId ?? "");
+      handlers.onBotInteract?.(
+        event.player.name,
+        target.name,
+        event.itemStack?.typeId ?? "",
+      );
     } catch (e: any) {
       console.error(`[mockplayer3] 假人交互对账异常: ${e?.message ?? e}`);
     }
@@ -284,6 +392,9 @@ export function installBridges(handlers: BridgeHandlers): () => void {
   world.afterEvents.playerInventoryItemChange.subscribe(onInvChange);
   world.afterEvents.effectAdd.subscribe(onEffectAdd);
   world.afterEvents.entityHurt.subscribe(onHurt);
+  world.afterEvents.entityHealthChanged.subscribe(onHealthChanged);
+  world.afterEvents.playerDimensionChange.subscribe(onDimensionChanged);
+  world.afterEvents.entityLoad.subscribe(onTickingLoad);
   world.afterEvents.itemUse.subscribe(onItemUse);
   world.beforeEvents.playerInteractWithEntity.subscribe(onInteractEntity);
   world.beforeEvents.playerInteractWithBlock.subscribe(onInteractBlock);
@@ -326,6 +437,21 @@ export function installBridges(handlers: BridgeHandlers): () => void {
     }
     try {
       world.afterEvents.effectAdd.unsubscribe(onEffectAdd);
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      world.afterEvents.entityHealthChanged.unsubscribe(onHealthChanged);
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      world.afterEvents.playerDimensionChange.unsubscribe(onDimensionChanged);
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      world.afterEvents.entityLoad.unsubscribe(onTickingLoad);
     } catch {
       /* 忽略 */
     }

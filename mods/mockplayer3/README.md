@@ -19,18 +19,19 @@ Minecraft Bedrock 模拟玩家（假人）Addon：创建、上下线、工作模
 
 因此**世界必须开启「Beta APIs」实验开关**，否则脚本不会加载。这不是迁移引入的限制，是上游既有事实。
 
-### 2. 声明的最低游戏版本与代码实际要求不一致（已知问题，未修改）
+### 2. 最低游戏版本与实现通道（重构后已一致）
 
 清单声明 `min_engine_version [1,21,130]`，但代码直接调用 `world.tickingAreaManager` 且无存在性判空：
 
-- `scripts/engine/TickingAreas.ts:89`、`scripts/engine/Rig.ts:262/267/292`、`scripts/interface/Commands.Admin.ts:152`
-- 该属性自 `@minecraft/server` **2.6.0**（对应游戏 **1.26.10**）起才存在
+**结论（已随常加载重构更新）**：本仓已不再通过脚本注册自定义维度，也不再使用 GameTest 装置。
+测试维度由行为包 JSON 声明（`behavior_packs/mockplayer3/dimensions/test.json`，标识
+`mockplayer:test`），随包加载，在 `min_engine_version` 1.21.130 上即可用；常加载的继承层
+一律走 `world.tickingAreaManager`（自游戏 1.21.130 存在），ticking 层由带
+`minecraft:tick_world` 的自定义实体承担。因此清单里的 `[1,21,130]` 现在与实际要求一致。
 
-实测：用 `@minecraft/server` 2.4.0 / 2.5.0 编译全量 `scripts/` 各报 8 处 `TS2339: Property 'tickingAreaManager' does not exist on type 'World'`；2.6.0 起消失。
-
-**结论**：实际可用的最低游戏版本是 **1.26.10**，而非清单所写的 1.21.130。在 1.21.130 ~ 1.26.0 上启用本模组，常加载相关代码会在运行时失败（属性为 `undefined`，调用即抛错）。
-
-本次迁移**按原值保留 `[1,21,130]` 不做修改**，仅在此记录，供后续独立评估（改成 `[1,26,10]`，或给 `tickingAreaManager` 加存在性判空并降级）。
+> 历史记录：重构前那套「永续 GameTest 装置 + 命令建区」的实现在 1.21.130 ~ 1.26.0 上会运行时
+> 失败（`dimensionRegistry` 缺失、`tickingarea` 命令通道不可枚举），本文档原先把最低版本
+> 记成 1.26.10。该实现已整体删除。
 
 ## 功能概览
 
@@ -38,7 +39,17 @@ Minecraft Bedrock 模拟玩家（假人）Addon：创建、上下线、工作模
 
 ### 上线 / 下线 / 常加载
 
-假人的生命周期由 `safeOnline` / `safeOffline` 两个唯一入口驱动，覆盖命令、面板、重连、自动、恢复五类触发源；两类辅助常加载（Sim4 圆形域与 SingleChunk）保障区块稳定。
+假人的生命周期由单一管线驱动，覆盖命令、面板、重连、自动、恢复五类触发源。常加载改为**七档叠加模型**：
+
+| 档位 | 含义 | 加载通道 |
+| --- | --- | --- |
+| `none` | 不加载 | 无（且会释放既有加载中心） |
+| `weak` | 弱加载 | 引擎加载中心 |
+| `inherit57` | 继承 57 区块 | 弱加载 + 管理器建区后卸载 |
+| `ticking-2_3` / `ticking-4` / `ticking-5` / `ticking-6` | 随身实体 | 弱加载 + 骑在假人肩上的 `mockplayer3:ticking` 实体 |
+
+档位随记录持久化，可在假人面板或 `/mp:position` 同组命令里随时切换；`/mp:chunkload <假人>` 输出
+17×17 的加载范围分布图（绿色=加载且被 tick，红色=加载未 tick，只在弱加载档出现）。
 
 | 主题 | 文档 |
 | --- | --- |
@@ -85,7 +96,7 @@ Minecraft Bedrock 模拟玩家（假人）Addon：创建、上下线、工作模
 | 行为 | `/mp:work` `/mp:follow` `/mp:sneak` `/mp:flow` `/mp:trident` |
 | 物品与存储 | `/mp:storage` `/mp:reclaim` `/mp:recover` `/mp:migrate` `/mp:container` |
 | 钓鱼 | `/mp:fish` `/mp:fishstore` `/mp:fishlock` `/mp:fishspot` |
-| 检查与运维 | `/mp:listbots` `/mp:data` `/mp:cmdlist` `/mp:test` `/mp:chunkarea` `/mp:breakblock` `/mp:fixrule` `/mp:notify` |
+| 检查与运维 | `/mp:listbots` `/mp:data` `/mp:cmdlist` `/mp:test` `/mp:chunkload` `/mp:position` `/mp:breakblock` `/mp:notify` |
 | 面板与管理 | `/mp:menu` `/mp:admin` |
 
 ## 数据版本与迁移
@@ -94,6 +105,7 @@ Minecraft Bedrock 模拟玩家（假人）Addon：创建、上下线、工作模
 
 | 版本 | 结构 | 说明 |
 | --- | --- | --- |
+| v3 | 三坐标槽位 + 常加载档位 | 当前版本：`position` / `respawnPoint` / `deathPoint` 各自带维度，朝向独立为 `bodyRotation` / `headRotation`，新增 `chunkLoad` |
 | v1 | 无版本字段 | 引入版本号之前的历史记录；读盘时按 v1 识别 |
 | v2 | 带 `recordVersion: 2` | 当前结构；旧两级模式 `harvestKind` 已折进 `workMode` |
 
@@ -116,13 +128,13 @@ Minecraft Bedrock 模拟玩家（假人）Addon：创建、上下线、工作模
 
 ```
 scripts/
-  domain/       48 个文件  零 @minecraft 依赖的纯逻辑（模型、目录、规则、路由策略）
-  application/  21 个文件  用例编排（生命周期、模式切换、配额）
-  engine/       45 个文件  适配层（方块/容器/实体 IO、寻路、常加载、物品仓）
-  interface/    32 个文件  命令目录、面板、事件订阅、通知
+  domain/       52 个文件  零 @minecraft 依赖的纯逻辑（模型、目录、规则、路由策略）
+  application/  26 个文件  用例编排（生命周期、模式切换、配额）
+  engine/       46 个文件  适配层（方块/容器/实体 IO、寻路、常加载、物品仓）
+  interface/    35 个文件  命令目录、面板、事件订阅、通知
   Composition.ts           组合根（装配 domain/engine/application）
   main.ts                  入口（startup 注册命令、订阅事件）
-tests/          34 个文件  离线单测（domain + 部分 engine 适配层）
+tests/          48 个文件  离线单测（domain + 部分 engine 适配层）
 docs/features/  13 篇     功能文档
 behavior_packs/mockplayer3/
 resource_packs/mockplayer3/

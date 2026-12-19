@@ -23,7 +23,11 @@ import {
   raidVictoryReport,
   mergeVillageHero,
 } from "../../domain/RaidRules";
-import type { EffectInfo, HeroTransfer, RaidVictoryFee } from "../../domain/RaidRules";
+import type {
+  EffectInfo,
+  HeroTransfer,
+  RaidVictoryFee,
+} from "../../domain/RaidRules";
 import type { BotEventBus } from "../Events";
 import type { Runtime } from "../Runtime";
 import type { SaveGate } from "../../engine/SaveGate";
@@ -63,7 +67,7 @@ export class RaidCap implements Capability {
     private readonly runtime: Runtime,
     private readonly events: BotEventBus,
     private readonly host: CapabilityHost,
-    private readonly saveGate: SaveGate
+    private readonly saveGate: SaveGate,
   ) {
     // 村庄英雄=胜利唯一信号（桥已限假人实体；兆头事件本能力不关心）
     events.on("botEffectAdded", (ev) => this.handleEffect(ev.botId, ev.typeId));
@@ -103,14 +107,24 @@ export class RaidCap implements Capability {
       st.grantAt = now + RAID_OMEN_GRANT_INTERVAL_TICKS;
       if (!grantRaidOmen(botId)) {
         const record = this.runtime.record(botId);
-        console.warn(`[mockplayer3] ${record?.name ?? botId} 袭击之兆施加失败（本拍跳过）`);
+        console.warn(
+          `[mockplayer3] ${record?.name ?? botId} 袭击之兆施加失败（本拍跳过）`,
+        );
       }
       // 待移除村庄英雄随本节拍（100t）低频重试：效果已不在身或移除成功即清标记
-      if (st.heroRemovalPending && (botVillageHero(botId) === undefined || removeBotVillageHero(botId))) {
+      if (
+        st.heroRemovalPending &&
+        (botVillageHero(botId) === undefined || removeBotVillageHero(botId))
+      ) {
         st.heroRemovalPending = false;
       }
     }
-    this.setPhase(session, Math.min(RAID_HEARTBEAT_TICKS, Math.max(1, st.grantAt - now)), "SUSTAIN", now);
+    this.setPhase(
+      session,
+      Math.min(RAID_HEARTBEAT_TICKS, Math.max(1, st.grantAt - now)),
+      "SUSTAIN",
+      now,
+    );
   }
 
   stop(session: Session, _now: number): void {
@@ -133,7 +147,9 @@ export class RaidCap implements Capability {
     const record = this.runtime.record(botId);
     if (!record) return "假人记录不存在";
     // 判序成本升序：难度/瓶数为廉价读，慢操作村庄扫描仅在两道放行后执行
-    const gate = diagnoseRaidGate(readDifficulty(), countBottles(botId), () => scanVillagePresence(botId));
+    const gate = diagnoseRaidGate(readDifficulty(), countBottles(botId), () =>
+      scanVillagePresence(botId),
+    );
     if (!gate.ok) {
       console.warn(`[mockplayer3] ${record.name} 劫掠未启动：${gate.message}`);
       clearRaidOmens(botId); // 上一轮残留兆头不留挂身
@@ -141,20 +157,26 @@ export class RaidCap implements Capability {
     }
     // 闸门全过才收瓶费：启动扣一瓶
     if (!spendBottle(botId)) {
-      console.warn(`[mockplayer3] ${record.name} 劫掠未启动：${NO_BOTTLE_MESSAGE}`);
+      console.warn(
+        `[mockplayer3] ${record.name} 劫掠未启动：${NO_BOTTLE_MESSAGE}`,
+      );
       return NO_BOTTLE_MESSAGE; // 判定后瓶被拿走/写失败——同无瓶处置
     }
     // 残留村庄英雄挂身会断下一次胜利的 effectAdd 链，启动前先清（失败置待移除标记，心跳重试）
     const st = this.runtime.raidState(botId);
     if (botVillageHero(botId) !== undefined && !removeBotVillageHero(botId)) {
       st.heroRemovalPending = true;
-      console.warn(`[mockplayer3] ${record.name} 启动前清理残留村庄英雄失败（心跳重试）`);
+      console.warn(
+        `[mockplayer3] ${record.name} 启动前清理残留村庄英雄失败（心跳重试）`,
+      );
     }
     st.sustaining = true;
     st.grantAt = now; // 到点即施，首轮不等间隔
     // 开张不做游戏内播报：能否开袭、能否打赢都不由本能力保证，只有胜利才发消息
     const bottlesLeft = countBottles(botId);
-    console.info(`[mockplayer3] ${record.name} 劫掠已开张：本瓶已扣，剩余 ${bottlesLeft} 瓶`);
+    console.info(
+      `[mockplayer3] ${record.name} 劫掠已开张：本瓶已扣，剩余 ${bottlesLeft} 瓶`,
+    );
     return undefined;
   }
 
@@ -208,11 +230,18 @@ export class RaidCap implements Capability {
 
       const alive = botAlive(botId);
       record.raidVictories += 1; // 累积胜场持久化（跨会话/重启）
-      if (!this.saveGate.saveRecord(record)) console.warn(`[mockplayer3] ${record.name} 劫掠胜场落盘失败`);
+      if (!this.saveGate.saveRecord(record))
+        console.warn(`[mockplayer3] ${record.name} 劫掠胜场落盘失败`);
 
       // 实体不在场只累计胜场，不读背包/不移除/不扣瓶（不在场读瓶恒 0，等下一次事件）
       if (!alive) {
-        const report = raidVictoryReport(record.name, 0, record.raidVictories, undefined, "absent");
+        const report = raidVictoryReport(
+          record.name,
+          0,
+          record.raidVictories,
+          undefined,
+          "absent",
+        );
         this.notifyStatus(record, "victory", report);
         return;
       }
@@ -226,13 +255,26 @@ export class RaidCap implements Capability {
       const transfer = this.grantHeroToOwner(record, hero);
       if (!removeBotVillageHero(botId)) {
         st.heroRemovalPending = true;
-        console.warn(`[mockplayer3] ${record.name} 移除村庄英雄失败（心跳重试）`);
+        console.warn(
+          `[mockplayer3] ${record.name} 移除村庄英雄失败（心跳重试）`,
+        );
       }
       const fee: RaidVictoryFee = charged ? "charged" : "unpaid";
       const bottlesLeft = countBottles(botId);
-      const report = raidVictoryReport(record.name, bottlesLeft, record.raidVictories, hero, fee);
+      const report = raidVictoryReport(
+        record.name,
+        bottlesLeft,
+        record.raidVictories,
+        hero,
+        fee,
+      );
       this.notifyStatus(record, "victory", report);
-      if (transfer === "grantFailed") notifyOwner(record.ownerKey, `[劫掠] ${HERO_GRANT_FAILED_MESSAGE}`, "warn");
+      if (transfer === "grantFailed")
+        notifyOwner(
+          record.ownerKey,
+          `[劫掠] ${HERO_GRANT_FAILED_MESSAGE}`,
+          "warn",
+        );
 
       // 扣不起 = 瓶尽：清兆头停止施加并落空闲（胜场与英雄已计入并转移，本轮胜利不作废）
       if (st.sustaining && !charged) {
@@ -241,7 +283,9 @@ export class RaidCap implements Capability {
       }
       if (charged) st.grantAt = clock.now(); // 续上兆头，覆盖不断档
     } catch (e: any) {
-      console.warn(`[mockplayer3] 劫掠胜利处理异常 bot=${botId}: ${e?.message ?? e}`);
+      console.warn(
+        `[mockplayer3] 劫掠胜利处理异常 bot=${botId}: ${e?.message ?? e}`,
+      );
     }
   }
 
@@ -251,7 +295,10 @@ export class RaidCap implements Capability {
    * @param hero 调用侧已读到的假人英雄效果（不可读 undefined）
    * @returns 转移结果，调用侧据此决定是否另发一条消息
    */
-  private grantHeroToOwner(record: BotRecord, hero: EffectInfo | undefined): HeroTransfer {
+  private grantHeroToOwner(
+    record: BotRecord,
+    hero: EffectInfo | undefined,
+  ): HeroTransfer {
     if (!hero) return "noHeroOnBot";
     const ownerName = record.ownerKey;
     if (!ownerName) return "noOwner";
@@ -261,7 +308,9 @@ export class RaidCap implements Capability {
     }
     const merged = mergeVillageHero(hero, playerVillageHero(ownerName));
     if (!grantVillageHero(ownerName, merged)) {
-      console.warn(`[mockplayer3] ${record.name} 村庄英雄叠加给 ${ownerName} 失败（效果写入失败）`);
+      console.warn(
+        `[mockplayer3] ${record.name} 村庄英雄叠加给 ${ownerName} 失败（效果写入失败）`,
+      );
       return "grantFailed";
     }
     broadcastWorld(heroTransferredNotice(record.name, ownerName, merged));
@@ -283,11 +332,22 @@ export class RaidCap implements Capability {
       notifyOwner(record.ownerKey, text);
       return;
     }
-    // 维度取实体当下真值（record.dimensionId 是下线/设家点快照，跨维传送后播报会喊到空维）
-    notifyOwnerAndNearby(record.ownerKey, self.dimensionId, self.location, RAID_NOTIFY_RADIUS, text);
+    // 维度取实体当下真值（record.position.dimensionId 是下线/设家点快照，跨维传送后播报会喊到空维）
+    notifyOwnerAndNearby(
+      record.ownerKey,
+      self.dimensionId,
+      self.location,
+      RAID_NOTIFY_RADIUS,
+      text,
+    );
   }
 
-  private setPhase(session: Session, wakeDelay: number, name: RaidCapPhase, now: number): void {
+  private setPhase(
+    session: Session,
+    wakeDelay: number,
+    name: RaidCapPhase,
+    now: number,
+  ): void {
     const cap = session.capability;
     if (cap) cap.phase = { name, nextWakeAt: now + wakeDelay };
   }

@@ -8,23 +8,51 @@ import type { Vector3 } from "@minecraft/server";
 import type { Vec3 } from "../domain/Coords";
 import { horizontalDistance } from "../domain/Coords";
 import { LEGACY_TAG_PREFIX } from "../domain/Migrate";
-import { EQUIP_SLOT_NAMES, INVENTORY_SIZE, BOT_MARKER_TAG } from "../domain/Record";
-import type { EquipSlotName, ExperienceRecord, SerializedEffect } from "../domain/Record";
+import {
+  EQUIP_SLOT_NAMES,
+  INVENTORY_SIZE,
+  BOT_MARKER_TAG,
+} from "../domain/Record";
+import type {
+  EquipSlotName,
+  ExperienceRecord,
+  SerializedEffect,
+} from "../domain/Record";
 import type { SlotDigest } from "../domain/Fingerprint";
 import type { InventorySlotProbe } from "../domain/WorkChest";
 import type { NotifyLevel, NotifySetting } from "../domain/NotifyRules";
 import { lootFingerprint, mismatchedSlots } from "../domain/Fingerprint";
 import { permitVaultRead, permitVaultTrust } from "../domain/SavePolicy";
 import { totalXpForLevel } from "../domain/XpMath";
-import { isTestDimensionRegion, storageUnavailableReason } from "../domain/Compat";
+import {
+  isTestDimensionRegion,
+  storageUnavailableReason,
+} from "../domain/Compat";
 import { asSimulated } from "./Compat";
 import type { SimulatedPlayer } from "@minecraft/server-gametest";
 import { entityGateway } from "./EntityGateway";
+import {
+  clearLoadAnchor,
+  parkLoadAnchor,
+  setLoadAnchor,
+  type LoadAnchorHolder,
+} from "./ChunkLoad";
+import {
+  dismountTicking,
+  mountTicking,
+  type RideableHolder,
+} from "./TickingBody";
+import { parkPoint } from "../domain/ChunkLoad";
+import type { Point } from "../domain/Location";
 import { clock } from "./Clock";
-import { customDimensionAvailable, customDimensionFailure } from "./Rig";
+import { customDimensionAvailable, customDimensionFailure } from "./Compat";
 import { itemEnchantments } from "./Atomic";
 import { ItemVault } from "./ItemVault";
-import { getNotifySetting, sendNotify, setNotifySetting as persistNotifySetting } from "./NotifyStore";
+import {
+  getNotifySetting,
+  sendNotify,
+  setNotifySetting as persistNotifySetting,
+} from "./NotifyStore";
 import type { NotifyDelivery } from "./NotifyStore";
 import { EQUIP_SLOT_MAP } from "./EquipSlots";
 
@@ -40,7 +68,8 @@ function equipFingerprint(item: ItemStack | null): string {
   if (!item) return "-";
   let damage = 0;
   try {
-    const dur = item.getComponent("minecraft:damageable") as { damage?: number } | undefined;
+    const dur = item.getComponent("minecraft:damageable") as
+      { damage?: number } | undefined;
     damage = dur?.damage ?? 0;
   } catch {
     /* 组件不可读按无耐久 */
@@ -120,7 +149,11 @@ const VAULT_READY_POLL_TICKS = 5;
 const VAULT_READY_WAIT_TICKS = 100;
 
 /** 36 格归属判定：选中格=主手，其余 0-8=热栏，9-35=背包（三开关互不重叠） */
-function slotWanted(sel: ReclaimSelection, slot: number, handSlot: number): boolean {
+function slotWanted(
+  sel: ReclaimSelection,
+  slot: number,
+  handSlot: number,
+): boolean {
   if (slot === handSlot) return sel.mainhand;
   if (slot < HOTBAR_SIZE) return sel.hotbar;
   return sel.inventory;
@@ -164,7 +197,10 @@ export class EntityOps {
   }
 
   /** 死亡窗口内的实体回取（F-04：回调后短期仍可读；句柄仍归网关） */
-  private entity(botId: number, knownEntityId?: string): SimulatedPlayer | null {
+  private entity(
+    botId: number,
+    knownEntityId?: string,
+  ): SimulatedPlayer | null {
     return entityGateway.resolveBot(botId, knownEntityId);
   }
 
@@ -177,7 +213,7 @@ export class EntityOps {
     dimensionId: string,
     yaw: number,
     pitch: number,
-    knownEntityId?: string
+    knownEntityId?: string,
   ): OpResult {
     const bot = this.entity(botId, knownEntityId);
     if (!bot) return { ok: false, reason: "实体不可达" };
@@ -188,7 +224,10 @@ export class EntityOps {
       return { ok: false, reason: `维度无效 ${dimensionId}` };
     }
     try {
-      bot.teleport(position, { dimension: dim, rotation: { x: pitch, y: yaw } });
+      bot.teleport(position, {
+        dimension: dim,
+        rotation: { x: pitch, y: yaw },
+      });
     } catch (e: any) {
       return { ok: false, reason: `传送失败: ${e?.message ?? e}` };
     }
@@ -206,7 +245,7 @@ export class EntityOps {
     return { ok: true };
   }
 
-  /** 读实体当下姿态（记录 home 冲刷用） */
+  /** 读实体当下姿态（记录当前坐标与朝向的写回来源） */
   readPose(botId: number, knownEntityId?: string): PoseSnapshot | null {
     const bot = this.entity(botId, knownEntityId);
     if (!bot) return null;
@@ -235,7 +274,10 @@ export class EntityOps {
     try {
       const want = new Set([BOT_MARKER_TAG, ...tags]);
       for (const t of bot.getTags()) {
-        if (t.startsWith(LEGACY_TAG_PREFIX) || (t.startsWith("mockplayer3:") && !want.has(t))) {
+        if (
+          t.startsWith(LEGACY_TAG_PREFIX) ||
+          (t.startsWith("mockplayer3:") && !want.has(t))
+        ) {
           try {
             bot.removeTag(t);
           } catch {
@@ -301,21 +343,103 @@ export class EntityOps {
     }
   }
 
-  /** 重生点双写（F-08：记录 + 实体 setSpawnPoint，死亡原地复活语义） */
-  setSpawnPoint(botId: number, position: Vector3, dimensionId: string): void {
+  // ─── 加载中心与合体原子（句柄不出 engine） ──
+
+  /**
+   * 把加载中心设到指定点。
+   *
+   * **引擎重生点只当加载中心用**：它决定哪片区块被加载与 tick，不再决定复活落点。
+   */
+  setLoadAnchorAt(botId: number, point: Point): OpResult {
     const bot = this.entity(botId);
-    if (!bot) return;
+    if (!bot) return { ok: false, reason: "实体不可达" };
+    return setLoadAnchor(bot as unknown as LoadAnchorHolder, point);
+  }
+
+  /** 把加载中心停泊到主世界原点（释放第一步） */
+  parkLoadAnchor(botId: number): OpResult {
+    const bot = this.entity(botId);
+    if (!bot) return { ok: true };
+    return parkLoadAnchor(bot as unknown as LoadAnchorHolder, parkPoint());
+  }
+
+
+  /**
+   * 读当前的引擎加载中心（诊断与实机用例用）。
+   *
+   * **这是唯一能查「加载中心到底指哪」的入口**：`getSpawnPoint` 只声明在玩家型实体上，
+   * 且已清时返回 `undefined`——把这两种情况分开报，排查「档位说不加载却仍在加载」时才有一手证据。
+   */
+  loadAnchorOf(
+    botId: number,
+    knownEntityId?: string,
+  ): { x: number; y: number; z: number; dimensionId: string } | undefined {
+    const bot = this.entity(botId, knownEntityId);
+    if (!bot) return undefined;
     try {
-      bot.setSpawnPoint({ x: position.x, y: position.y, z: position.z, dimension: world.getDimension(dimensionId) });
+      const spawn: unknown = (
+        bot as unknown as { getSpawnPoint?: () => unknown }
+      ).getSpawnPoint?.();
+      if (!spawn || typeof spawn !== "object") return undefined;
+      const point = spawn as {
+        x?: number;
+        y?: number;
+        z?: number;
+        dimension?: { id?: string };
+      };
+      if (typeof point.x !== "number" || typeof point.z !== "number")
+        return undefined;
+      return {
+        x: point.x,
+        y: typeof point.y === "number" ? point.y : 0,
+        z: point.z,
+        dimensionId:
+          typeof point.dimension?.id === "string" ? point.dimension.id : "",
+      };
     } catch {
-      // API 缺失/维度未加载：记录侧仍有真源，吞异常
+      return undefined;
     }
+  }
+
+  /** 清除加载中心（释放第二步） */
+  clearLoadAnchor(botId: number): OpResult {
+    const bot = this.entity(botId);
+    if (!bot) return { ok: true };
+    return clearLoadAnchor(bot as unknown as LoadAnchorHolder);
+  }
+
+  /**
+   * 取假人实体作为「可承载座位的实体」（合体/解体与三步传送用）。
+   *
+   * 只把能力收窄成 `RideableHolder`，MUST NOT 把完整的 `SimulatedPlayer` 句柄交出去——
+   * 调用方只该问「能不能坐」，不该顺手拿它做别的事。
+   */
+  asRideable(botId: number, knownEntityId?: string): RideableHolder | null {
+    const bot = this.entity(botId, knownEntityId);
+    return bot ? (bot as unknown as RideableHolder) : null;
+  }
+
+  /** 让 ticking 骑到假人肩上 */
+  mountTickingOn(botId: number, ticking: unknown): OpResult {
+    const holder = this.asRideable(botId);
+    if (!holder) return { ok: false, reason: "实体不可达" };
+    return mountTicking(ticking as never, holder);
+  }
+
+  /** 让 ticking 从假人肩上下来（不改变位置） */
+  dismountTickingFrom(botId: number, ticking: unknown): OpResult {
+    const holder = this.asRideable(botId);
+    if (!holder) return { ok: false, reason: "实体不可达" };
+    return dismountTicking(ticking as never, holder);
   }
 
   // ─── 经验/效果原子 ──
 
   /** 捕获经验快照（level+当下等级内进度 → totalXp 由 domain XpMath 推得） */
-  captureExperience(botId: number, knownEntityId?: string): ExperienceRecord | null {
+  captureExperience(
+    botId: number,
+    knownEntityId?: string,
+  ): ExperienceRecord | null {
     const bot = this.entity(botId, knownEntityId);
     if (!bot) return null;
     try {
@@ -348,7 +472,11 @@ export class EntityOps {
     try {
       for (const e of bot.getEffects()) {
         if (!e.typeId || EXCLUDED_EFFECTS.has(e.typeId)) continue;
-        out.push({ id: e.typeId, durationTicks: e.duration, amplifier: e.amplifier });
+        out.push({
+          id: e.typeId,
+          durationTicks: e.duration,
+          amplifier: e.amplifier,
+        });
       }
     } catch {
       /* 瞬态失效：按无效果处理 */
@@ -377,28 +505,39 @@ export class EntityOps {
    */
   exportItems(botId: number, knownEntityId?: string): OpResult {
     // 恢复未完成：实体态可能是空壳，绝不落仓，也不建滞留快照（快照会在解封后覆盖旧仓）
-    if (this.vaultBlocked.has(botId)) return { ok: false, reason: "物品仓恢复未完成，本会话暂不写回" };
+    if (this.vaultBlocked.has(botId))
+      return { ok: false, reason: "物品仓恢复未完成，本会话暂不写回" };
     const bot = this.entity(botId, knownEntityId);
     if (!bot) return { ok: false, reason: "实体不可达，无法导出物品" };
     const inv: (ItemStack | null)[] = [];
     const container = bot.getComponent("minecraft:inventory")?.container;
     if (container) {
-      for (let i = 0; i < INVENTORY_SIZE; i++) inv.push(container.getItem(i) ?? null);
+      for (let i = 0; i < INVENTORY_SIZE; i++)
+        inv.push(container.getItem(i) ?? null);
     }
     const equip: (ItemStack | null)[] = [];
     const equipComp = bot.getComponent("minecraft:equippable");
     if (equipComp) {
-      for (const name of EQUIP_SLOT_NAMES) equip.push(equipComp.getEquipment(EQUIP_SLOT_MAP[name]) ?? null);
+      for (const name of EQUIP_SLOT_NAMES)
+        equip.push(equipComp.getEquipment(EQUIP_SLOT_MAP[name]) ?? null);
       EQUIP_SLOT_NAMES.forEach((name, i) =>
-        this.equipBaselines.set(`${botId}:${name}`, equipFingerprint(equip[i] ?? null))
+        this.equipBaselines.set(
+          `${botId}:${name}`,
+          equipFingerprint(equip[i] ?? null),
+        ),
       );
     }
     const items = countItems(inv) + countItems(equip);
     if (!this.vault.regionReady(this.vault.getBinding(botId)?.regionId)) {
       if (items > 0) this.pendingExports.set(botId, { inv, equip, items });
       else this.pendingExports.delete(botId);
-      console.warn(`[mockplayer3] 导出暂存 bot=${botId}：物品仓区块未加载（${items} 件待补写）`);
-      return { ok: false, reason: `物品仓区块未加载，${items} 件已暂存内存待补写` };
+      console.warn(
+        `[mockplayer3] 导出暂存 bot=${botId}：物品仓区块未加载（${items} 件待补写）`,
+      );
+      return {
+        ok: false,
+        reason: `物品仓区块未加载，${items} 件已暂存内存待补写`,
+      };
     }
     if (container) this.vault.saveInventory(botId, inv);
     if (equipComp) this.vault.saveEquipment(botId, equip);
@@ -414,12 +553,15 @@ export class EntityOps {
     if (this.pendingExports.size === 0) return 0;
     let done = 0;
     for (const [botId, snap] of [...this.pendingExports]) {
-      if (!this.vault.regionReady(this.vault.getBinding(botId)?.regionId)) continue;
+      if (!this.vault.regionReady(this.vault.getBinding(botId)?.regionId))
+        continue;
       this.vault.saveInventory(botId, snap.inv);
       this.vault.saveEquipment(botId, snap.equip);
       this.pendingExports.delete(botId);
       done++;
-      console.warn(`[mockplayer3] 滞留物品已补写仓 bot=${botId}（${snap.items} 件）`);
+      console.warn(
+        `[mockplayer3] 滞留物品已补写仓 bot=${botId}（${snap.items} 件）`,
+      );
     }
     return done;
   }
@@ -438,13 +580,22 @@ export class EntityOps {
    * @returns ok=仓可读或无需仓；false=超时，reason 可直接展示给玩家
    */
   async prepareVault(botId: number): Promise<OpResult> {
-    if (!this.vault.hasStoredSlots(botId) && !this.pendingExports.has(botId)) return { ok: true };
+    if (!this.vault.hasStoredSlots(botId) && !this.pendingExports.has(botId))
+      return { ok: true };
     const bound = this.vault.getBinding(botId)?.regionId;
     // 已知永久不可读（版本门禁/区域记录缺失）不空等，直接给可照做的原因
-    if (bound && ((isTestDimensionRegion(bound) && !customDimensionAvailable()) || !this.vault.hasRegion(bound)))
+    if (
+      bound &&
+      ((isTestDimensionRegion(bound) && !customDimensionAvailable()) ||
+        !this.vault.hasRegion(bound))
+    )
       return { ok: false, reason: this.vaultUnavailableReason(botId) };
     if (this.vault.regionReady(bound)) return { ok: true }; // 顺带触发懒注册与常加载挂载
-    for (let waited = 0; waited < VAULT_READY_WAIT_TICKS; waited += VAULT_READY_POLL_TICKS) {
+    for (
+      let waited = 0;
+      waited < VAULT_READY_WAIT_TICKS;
+      waited += VAULT_READY_POLL_TICKS
+    ) {
       await clock.sleep(VAULT_READY_POLL_TICKS);
       if (this.vault.regionReady(bound)) return { ok: true };
     }
@@ -462,7 +613,8 @@ export class EntityOps {
       return "物品仓区域记录缺失，无法读取物品（仓储记录可能被清理，请联系管理员）";
     // 注册失败（首选与兼容锚点都没建起来）是安装级原因
     const registerError = this.vault.lastRegisterError();
-    if (registerError) return storageUnavailableReason(customDimensionFailure(), registerError);
+    if (registerError)
+      return storageUnavailableReason(customDimensionFailure(), registerError);
     return "物品仓区块未加载：常加载未生效或世界尚未就绪（稍后重试；反复出现请检查常加载额度）";
   }
 
@@ -474,11 +626,16 @@ export class EntityOps {
     const snap = this.pendingExports.get(botId);
     if (!snap) return { ok: true };
     if (!this.vault.regionReady(this.vault.getBinding(botId)?.regionId))
-      return { ok: false, reason: `物品仓区块未加载，${snap.items} 件暂存物品尚未落仓` };
+      return {
+        ok: false,
+        reason: `物品仓区块未加载，${snap.items} 件暂存物品尚未落仓`,
+      };
     this.vault.saveInventory(botId, snap.inv);
     this.vault.saveEquipment(botId, snap.equip);
     this.pendingExports.delete(botId);
-    console.warn(`[mockplayer3] 滞留物品已补写仓 bot=${botId}（${snap.items} 件）`);
+    console.warn(
+      `[mockplayer3] 滞留物品已补写仓 bot=${botId}（${snap.items} 件）`,
+    );
     return { ok: true };
   }
 
@@ -492,9 +649,10 @@ export class EntityOps {
     if (!flush.ok) return { ok: false, reason: flush.reason };
     const verdict = permitVaultRead(
       this.vault.hasStoredSlots(botId),
-      this.vault.regionReady(this.vault.getBinding(botId)?.regionId)
+      this.vault.regionReady(this.vault.getBinding(botId)?.regionId),
     );
-    if (!verdict.allow) return { ok: false, reason: this.vaultUnavailableReason(botId) };
+    if (!verdict.allow)
+      return { ok: false, reason: this.vaultUnavailableReason(botId) };
     const savedInv = this.vault.readInventory(botId);
     const savedEquip = this.vault.readEquipment(botId);
     if (!savedInv && !savedEquip) {
@@ -506,7 +664,8 @@ export class EntityOps {
     const container = bot.getComponent("minecraft:inventory")?.container;
     const equipComp = bot.getComponent("minecraft:equippable");
     if (savedInv && !container) return { ok: false, reason: "背包组件不可用" };
-    if (savedEquip && !equipComp) return { ok: false, reason: "装备组件不可用" };
+    if (savedEquip && !equipComp)
+      return { ok: false, reason: "装备组件不可用" };
 
     let problems: string[] = [];
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -521,8 +680,10 @@ export class EntityOps {
         }
         const expected = savedInv.map(digestOf);
         const actual: (SlotDigest | null)[] = [];
-        for (let i = 0; i < INVENTORY_SIZE; i++) actual.push(digestOf(container.getItem(i)));
-        for (const n of mismatchedSlots(expected, actual)) problems.push(`inv#${n}`);
+        for (let i = 0; i < INVENTORY_SIZE; i++)
+          actual.push(digestOf(container.getItem(i)));
+        for (const n of mismatchedSlots(expected, actual))
+          problems.push(`inv#${n}`);
       }
       if (savedEquip && equipComp) {
         for (const name of EQUIP_SLOT_NAMES) {
@@ -535,13 +696,21 @@ export class EntityOps {
             continue;
           }
           const back = equipComp.getEquipment(EQUIP_SLOT_MAP[name]);
-          if (!back || back.typeId !== item.typeId || back.amount !== item.amount) problems.push(`equip:${name}`);
+          if (
+            !back ||
+            back.typeId !== item.typeId ||
+            back.amount !== item.amount
+          )
+            problems.push(`equip:${name}`);
         }
       }
       if (problems.length === 0) {
         // 导入完成=实体与仓一致：装备指纹以仓态播种（防首轮复查把存量当变化重播）
         for (const name of EQUIP_SLOT_NAMES)
-          this.equipBaselines.set(`${botId}:${name}`, equipFingerprint(savedEquip?.[name] ?? null));
+          this.equipBaselines.set(
+            `${botId}:${name}`,
+            equipFingerprint(savedEquip?.[name] ?? null),
+          );
         this.vaultBlocked.delete(botId); // 导入完成：解除写回封锁
         return { ok: true };
       }
@@ -564,7 +733,9 @@ export class EntityOps {
       this.exportItems(botId);
       return;
     }
-    const container = this.entity(botId)?.getComponent("minecraft:inventory")?.container;
+    const container = this.entity(botId)?.getComponent(
+      "minecraft:inventory",
+    )?.container;
     if (!container) return;
     let item: ItemStack | null = null;
     try {
@@ -628,7 +799,8 @@ export class EntityOps {
 
   /** 重生（F-04：仅 entityDie before 回调窗口内可调，窗口判定归调用方） */
   respawn(botId: number, knownEntityId: string): OpResult {
-    const bot = this.entity(botId, knownEntityId) ?? entityGateway.byId(knownEntityId);
+    const bot =
+      this.entity(botId, knownEntityId) ?? entityGateway.byId(knownEntityId);
     if (!bot) return { ok: false, reason: "死亡窗口内实体不可读" };
     try {
       const done = bot.respawn();
@@ -656,7 +828,11 @@ export class EntityOps {
    * 把物品与经验交付真实玩家：容器可纳则入包，溢出在玩家脚边落地；经验只增不减。
    * @returns items 按堆计；overflow 只计有剩余的堆——落地用 addItem 原生 remainder（保 NBT）
    */
-  giveToPlayer(playerName: string, items: ItemStack[], totalXp: number): { items: number; overflow: number } {
+  giveToPlayer(
+    playerName: string,
+    items: ItemStack[],
+    totalXp: number,
+  ): { items: number; overflow: number } {
     const out = { items: 0, overflow: 0 };
     const player = entityGateway.findRealPlayer(playerName);
     if (!player) return out;
@@ -698,7 +874,11 @@ export class EntityOps {
   }
 
   /** 真人传送（位置为纯数据交付，句柄不出 engine） */
-  tpPlayerTo(playerName: string, position: Vector3, dimensionId: string): OpResult {
+  tpPlayerTo(
+    playerName: string,
+    position: Vector3,
+    dimensionId: string,
+  ): OpResult {
     const player = entityGateway.findRealPlayer(playerName);
     if (!player) return { ok: false, reason: "玩家不在世界中" };
     let dim;
@@ -763,7 +943,11 @@ export class EntityOps {
    * sel 为回收子集；主手=当前选中格，热栏取其外 0-8、背包 9-35（三开关互斥）。缺省全量。
    * @returns null=实体不可达（调用方报错，绝不静默走仓）
    */
-  reclaimFromEntity(playerName: string, botId: number, sel: ReclaimSelection = FULL_RECLAIM): ReclaimCounts | null {
+  reclaimFromEntity(
+    playerName: string,
+    botId: number,
+    sel: ReclaimSelection = FULL_RECLAIM,
+  ): ReclaimCounts | null {
     const bot = this.entity(botId);
     if (!bot) return null;
     let handSlot = 0;
@@ -826,7 +1010,7 @@ export class EntityOps {
     playerName: string,
     botId: number,
     recordXp: ExperienceRecord,
-    sel: ReclaimSelection = FULL_RECLAIM
+    sel: ReclaimSelection = FULL_RECLAIM,
   ): ReclaimCounts {
     const items: ItemStack[] = [];
     const savedInv = this.vault.readInventory(botId);
@@ -857,19 +1041,29 @@ export class EntityOps {
     if (savedInv)
       this.vault.saveInventory(
         botId,
-        savedInv.map((it, i) => (taken[i] ? null : it))
+        savedInv.map((it, i) => (taken[i] ? null : it)),
       );
     if (savedEquip)
       this.vault.saveEquipment(
         botId,
-        EQUIP_SLOT_NAMES.map((n) => (equipTaken[n] ? null : (savedEquip[n] ?? null)))
+        EQUIP_SLOT_NAMES.map((n) =>
+          equipTaken[n] ? null : (savedEquip[n] ?? null),
+        ),
       );
-    return { items: given.items, overflow: given.overflow, xp, xpLevel: sel.xp ? recordXp.level : 0 };
+    return {
+      items: given.items,
+      overflow: given.overflow,
+      xp,
+      xpLevel: sel.xp ? recordXp.level : 0,
+    };
   }
 
   /** 仓是否有可恢复数据（mp:recover 的"无可恢复数据"回执判定） */
   vaultHasData(botId: number): boolean {
-    return this.vault.readInventory(botId) !== undefined || this.vault.readEquipment(botId) !== undefined;
+    return (
+      this.vault.readInventory(botId) !== undefined ||
+      this.vault.readEquipment(botId) !== undefined
+    );
   }
 
   /**
@@ -880,7 +1074,7 @@ export class EntityOps {
     return permitVaultTrust(
       this.pendingExports.has(botId),
       this.vault.hasStoredSlots(botId),
-      this.vault.regionReady(this.vault.getBinding(botId)?.regionId)
+      this.vault.regionReady(this.vault.getBinding(botId)?.regionId),
     ).allow;
   }
 
@@ -897,19 +1091,28 @@ export class EntityOps {
 
   /** 滞留导出诊断（巡检/管理面板：哪些假人的物品还压在内存里） */
   pendingExportList(): { botId: number; items: number }[] {
-    return [...this.pendingExports].map(([botId, snap]) => ({ botId, items: snap.items }));
+    return [...this.pendingExports].map(([botId, snap]) => ({
+      botId,
+      items: snap.items,
+    }));
   }
 
   /**
    * 真人位置快照（跟随能力跨层判距用——句柄不出 engine，纯数据上达）。
    * @returns 在线返回 id/位置/维度；离线或瞬态失效 undefined
    */
-  playerProbe(playerName: string): { id: string; location: Vec3; dimensionId: string } | undefined {
+  playerProbe(
+    playerName: string,
+  ): { id: string; location: Vec3; dimensionId: string } | undefined {
     const player = entityGateway.findRealPlayer(playerName);
     if (!player) return undefined;
     try {
       const l = player.location;
-      return { id: player.id, location: { x: l.x, y: l.y, z: l.z }, dimensionId: player.dimension.id };
+      return {
+        id: player.id,
+        location: { x: l.x, y: l.y, z: l.z },
+        dimensionId: player.dimension.id,
+      };
     } catch {
       return undefined;
     }
@@ -918,7 +1121,12 @@ export class EntityOps {
   // ─── 钓鱼播报/战利品观测 ──
 
   /** 区域播报：半径内真实玩家收报；假人不收报，无人附近静默丢弃 */
-  notifyNearby(dimId: string, center: Vec3, radius: number, text: string): void {
+  notifyNearby(
+    dimId: string,
+    center: Vec3,
+    radius: number,
+    text: string,
+  ): void {
     for (const p of entityGateway.realPlayersNear(dimId, center, radius)) {
       try {
         p.sendMessage(text);
@@ -933,8 +1141,13 @@ export class EntityOps {
    * 假人不收报，无人在线静默丢弃。
    */
   notifyNearestRealPlayer(dimId: string, center: Vec3, text: string): void {
-    let nearest: { p: { sendMessage(m: string): void }; dist: number } | undefined;
-    for (const p of entityGateway.realPlayersNear(dimId, center, Number.POSITIVE_INFINITY)) {
+    let nearest:
+      { p: { sendMessage(m: string): void }; dist: number } | undefined;
+    for (const p of entityGateway.realPlayersNear(
+      dimId,
+      center,
+      Number.POSITIVE_INFINITY,
+    )) {
       try {
         const dist = horizontalDistance(center, p.location);
         if (!nearest || dist < nearest.dist) nearest = { p, dist };
@@ -985,7 +1198,9 @@ export class EntityOps {
     const bot = this.entity(botId);
     if (!bot) return out;
     try {
-      const main = bot.getComponent("minecraft:inventory")?.container?.getItem(0);
+      const main = bot
+        .getComponent("minecraft:inventory")
+        ?.container?.getItem(0);
       if (main) out.add(main.typeId);
     } catch {
       /* 背包不可读：主手保护缺席，planWorkTransfer 仍强制跳过 0 格 */
@@ -1047,14 +1262,18 @@ export class EntityOps {
   deliverVaultToPlayer(
     playerName: string,
     botId: number,
-    totalXp: number
+    totalXp: number,
   ): { items: number; overflow: number; xp: number } {
-    const items = this.vault.takeAll(botId).filter((i): i is ItemStack => i !== null);
+    const items = this.vault
+      .takeAll(botId)
+      .filter((i): i is ItemStack => i !== null);
     // 滞留导出随删除一并交付（takeAll 已销绑定表，在途快照不能再写回仓）。
     // 快照是实体最后一次全量态，取代仓内旧副本交付（否则同物双发）。
     const held = this.pendingExports.get(botId);
     this.pendingExports.delete(botId);
-    const deliver = held ? held.inv.concat(held.equip).filter((i): i is ItemStack => i !== null) : items;
+    const deliver = held
+      ? held.inv.concat(held.equip).filter((i): i is ItemStack => i !== null)
+      : items;
     const given = this.giveToPlayer(playerName, deliver, totalXp);
     return { ...given, xp: totalXp };
   }
@@ -1066,7 +1285,11 @@ export class EntityOps {
    * @param level - 通知档位（缺省 info）
    * @returns 投递回执（sent/suppressed/unreachable）——关键告警方据此决定重试
    */
-  notifyPlayer(playerName: string, text: string, level: NotifyLevel = "info"): NotifyDelivery {
+  notifyPlayer(
+    playerName: string,
+    text: string,
+    level: NotifyLevel = "info",
+  ): NotifyDelivery {
     return sendNotify(playerName, text, level);
   }
 
@@ -1081,7 +1304,10 @@ export class EntityOps {
   }
 
   /** 名字占用判读（无副作用）：ghosts=未认领的假人标签实体；real=同名真人 */
-  inspectNameUsage(name: string, protectEntityIds: ReadonlySet<string>): { ghosts: number; real: number } {
+  inspectNameUsage(
+    name: string,
+    protectEntityIds: ReadonlySet<string>,
+  ): { ghosts: number; real: number } {
     let ghosts = 0;
     let real = 0;
     for (const p of entityGateway.nameBlockers(name)) {

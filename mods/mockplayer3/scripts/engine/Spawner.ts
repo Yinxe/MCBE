@@ -1,7 +1,6 @@
 // ─── 生成器（生成收口：装置中转、名字仲裁、生成后验名） ──────────────
-// 生成走 GameTest 装置中转：test 空间 (0,8,0) 生成 → 立即 teleport 目标点并带身体
-// 朝向（F-01：生成体旋转逐 tick 锁回，朝向只能靠 teleport 设置）；
-// 装置未就绪回退直生，直生后必 teleport 校正一次（F-02）。
+// 生成一律直生：模块级 spawnSimulatedPlayer 落在目标维度与坐标，随后 teleport 一次性
+// 校正位置与朝向（F-01：生成体旋转逐 tick 锁回，朝向只能靠 teleport 设置；F-02：校正必做）。
 // 重名防护（F-03）：生成前等待名字释放（2t 轮询、120 次上限），无主 "(N)" 幽灵
 // disconnect 加速释放（真人绝不动手）；生成后校验 bot.name===期望名，不符即销毁
 // 重试一次，仍不符放弃——绝不留 "(2)" 实体。
@@ -13,10 +12,6 @@ import type { SimulatedPlayer } from "@minecraft/server-gametest";
 import { BOT_MARKER_TAG } from "../domain/Record";
 import { asSimulated } from "./Compat";
 import { entityGateway } from "./EntityGateway";
-import { globalTest } from "./Rig";
-
-/** 装置中转生成点（test 空间内；只能在测试维度生成，finalize 统一传送目标） */
-const RIG_SPAWN_POS = { x: 0, y: 8, z: 0 };
 
 /** 名字释放轮询：每 2t 一次、上限 120 次 ≈12s（F-03：disconnect 后名字释放 ≥20t） */
 const NAME_POLL_EVERY_TICKS = 2;
@@ -33,7 +28,8 @@ export interface SpawnRequest {
   protectedEntityIds: ReadonlySet<string>;
 }
 
-export type SpawnOutcome = { ok: true; entityId: string } | { ok: false; reason: string };
+export type SpawnOutcome =
+  { ok: true; entityId: string } | { ok: false; reason: string };
 
 function delayTicks(ticks: number): Promise<void> {
   return new Promise((resolve) => system.runTimeout(() => resolve(), ticks));
@@ -42,7 +38,7 @@ function delayTicks(ticks: number): Promise<void> {
 /** 名字占用扫描：真人同名 / 受保护在线假人同名 / 幽灵计数（副作用=清无主幽灵） */
 function inspectName(
   name: string,
-  protect: ReadonlySet<string>
+  protect: ReadonlySet<string>,
 ): { free: boolean; realTaken: boolean; botTaken: boolean } {
   let free = true;
   let realTaken = false;
@@ -80,7 +76,7 @@ export class Spawner {
    */
   async arbitrateName(
     name: string,
-    protect: ReadonlySet<string>
+    protect: ReadonlySet<string>,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     for (let attempt = 0; attempt < NAME_POLL_LIMIT; attempt++) {
       const seen = inspectName(name, protect);
@@ -98,9 +94,10 @@ export class Spawner {
   async spawn(req: SpawnRequest): Promise<SpawnOutcome> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const bot = this.spawnOnce(req);
-      if (!bot) return { ok: false, reason: "生成失败（引擎拒绝或维度不可用）" };
+      if (!bot)
+        return { ok: false, reason: "生成失败（引擎拒绝或维度不可用）" };
       if (bot.name === req.name) {
-        this.finalize(bot, req, attempt === 0);
+        this.finalize(bot, req);
         entityGateway.prime(req.botId, req.name);
         return { ok: true, entityId: bot.id };
       }
@@ -123,15 +120,25 @@ export class Spawner {
    * 低版本没有测试维度、装置恒不就绪，走的正是这条直生路：模块级 spawnSimulatedPlayer
    * 直接落在目标维度与坐标，随后的 finalize 传送只做朝向校正。
    */
+  /**
+   * 单只生成：一律走模块级 `spawnSimulatedPlayer` 直生。
+   *
+   * **装置中转已整体退场**：原先先进 GameTest 的 test 空间再传送出来，只因为测试装置
+   * 顺手提供了那块区块的加载。加载现在由档位与 ticking 实体承担，装置失去存在理由，
+   * 直生路径成为唯一路径。
+   */
   private spawnOnce(req: SpawnRequest): SimulatedPlayer | null {
     try {
-      const test = globalTest;
-      if (test) return test.spawnSimulatedPlayer(RIG_SPAWN_POS, req.name, GameMode.Survival);
       const dim = world.getDimension(req.dimensionId);
       return spawnSimulatedPlayer(
-        { x: req.position.x, y: req.position.y, z: req.position.z, dimension: dim },
+        {
+          x: req.position.x,
+          y: req.position.y,
+          z: req.position.z,
+          dimension: dim,
+        },
         req.name,
-        GameMode.Survival
+        GameMode.Survival,
       );
     } catch {
       return null;
@@ -139,7 +146,7 @@ export class Spawner {
   }
 
   /** 统一收尾：teleport 目标点+身体朝向（F-01；直生时也是"必校正"的 F-02 动作）+ 假人标记 */
-  private finalize(bot: SimulatedPlayer, req: SpawnRequest, viaRig: boolean): void {
+  private finalize(bot: SimulatedPlayer, req: SpawnRequest): void {
     try {
       bot.teleport(req.position, {
         dimension: world.getDimension(req.dimensionId),
@@ -147,7 +154,7 @@ export class Spawner {
       });
     } catch (e: any) {
       console.warn(
-        `[mockplayer3] 生成校正传送失败 ${req.name}: ${e?.message ?? e}（${viaRig ? "装置路径" : "直生路径"}）`
+        `[mockplayer3] 生成校正传送失败 ${req.name}: ${e?.message ?? e}`,
       );
     }
     try {

@@ -61,15 +61,88 @@ const FULLWIDTH_SPACE = "\u3000";
  * @param origin - ~ 展开的基准坐标（执行者位置）
  * @returns 解析结果；非法返回中文错误串（轻校验策略）
  */
-export function parseCoordString(raw: string, origin: Vec3): { value?: ParsedCoord; error?: string } {
+/**
+ * 世界边界（X/Z 轴的绝对值上限）。
+ *
+ * **依据不是记忆，是两处查证**：
+ * 1. `@minecraft/server` 的 `LocationOutOfWorldBoundariesError` 注释只覆盖**高度**，
+ *    说明引擎侧没有针对 X/Z 的独立错误类型可依据；
+ * 2. 中文维基「世界边界」：边界长宽均为 59,999,968 格，即 X/Z = ±29,999,984，
+ *    并注明「默认位于 X/Z = ±29,999,984 是为了避免玩家掉出世界而预留了 1 个区块」。
+ *
+ * 因此取 **29,999,984** 而不是凑整到 30,000,000：后者比真实边界多出 16 格，
+ * 会把落在边界之外的坐标判为合法。
+ *
+ * **为什么在解析阶段就拦**：超界坐标在生成阶段会以 `LocationOutOfWorldBoundariesError`
+ * 失败，而该失败发生在串行队列的回调里，玩家侧曾经完全不可见。提前给出可读原因，
+ * 是让「提交 → 无反应」变成「提交 → 明确提示」的第一道闸门。
+ */
+export const WORLD_BORDER_LIMIT = 29999984;
+
+/** 世界高度范围（原版 -64..320） */
+export const WORLD_MIN_Y = -64;
+export const WORLD_MAX_Y = 320;
+
+/**
+ * 校验坐标的 X/Z 是否落在世界边界内。
+ *
+ * 与 {@link isWithinWorldHeight} 分开：高度是「每个维度的上下界」，水平是「整个世界的
+ * 边界」，两者来源不同、判据不同；合并成一个函数会让错误信息说不清是哪一类越界。
+ */
+export function checkHorizontalRange(location: { x: number; z: number }): {
+  ok: boolean;
+  reason: string;
+} {
+  for (const [axis, value] of [
+    ["x", location.x],
+    ["z", location.z],
+  ] as const) {
+    if (value < -WORLD_BORDER_LIMIT || value > WORLD_BORDER_LIMIT) {
+      return {
+        ok: false,
+        reason: `${axis} ${value} 超出世界边界（±${WORLD_BORDER_LIMIT}），超出后无法生成实体`,
+      };
+    }
+  }
+  return { ok: true, reason: "" };
+}
+
+/** 判断坐标是否在世界高度范围内 */
+export function isWithinWorldHeight(location: { y: number }): boolean {
+  return location.y >= WORLD_MIN_Y && location.y <= WORLD_MAX_Y;
+}
+
+/**
+ * 把坐标格式化为输入框可回填的文本。
+ *
+ * 小数保留至多 2 位、整数不显示小数点——回填时便于玩家修改。
+ * 用 `toFixed(2)` 而非 `Math.round(x*100)/100`：后者对负数向零取整，
+ * -20.125 会得到 -20.12 而不是期望的四舍五入结果。
+ */
+export function formatCoordinates(location: Vec3): string {
+  const round = (value: number): string => {
+    if (Number.isInteger(value)) return String(value);
+    return value.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  };
+  return `${round(location.x)} ${round(location.y)} ${round(location.z)}`;
+}
+
+export function parseCoordString(
+  raw: string,
+  origin: Vec3,
+): { value?: ParsedCoord; error?: string } {
   let normalized = raw
     .trim()
     .replace(/^[([【]/, "")
     .replace(/[)\]】]$/, "");
-  normalized = normalized.replace(/[，,]/g, " ").replace(new RegExp(FULLWIDTH_SPACE, "g"), " ").trim();
+  normalized = normalized
+    .replace(/[，,]/g, " ")
+    .replace(new RegExp(FULLWIDTH_SPACE, "g"), " ")
+    .trim();
   if (!normalized) return { error: "坐标不能为空" };
   const parts = normalized.split(/\s+/);
-  if (parts.length !== 3) return { error: "坐标需为三个分量（如 ~ ~ ~ 或 100 64 -200）" };
+  if (parts.length !== 3)
+    return { error: "坐标需为三个分量（如 ~ ~ ~ 或 100 64 -200）" };
   const bases = [origin.x, origin.y, origin.z];
   const out: number[] = [];
   for (let i = 0; i < 3; i++) {
@@ -77,8 +150,22 @@ export function parseCoordString(raw: string, origin: Vec3): { value?: ParsedCoo
     const isRelative = token.startsWith("~");
     const body = isRelative ? token.slice(1) : token;
     const num = body === "" ? 0 : parseFloat(body);
-    if (!Number.isFinite(num)) return { error: `坐标分量 ${token} 不是合法数字` };
+    if (!Number.isFinite(num))
+      return { error: `坐标分量 ${token} 不是合法数字` };
     out.push(isRelative ? bases[i]! + num : num);
   }
-  return { value: { x: out[0]!, y: out[1]!, z: out[2]! } };
+  const location = { x: out[0]!, y: out[1]!, z: out[2]! };
+
+  // 水平越界必须在解析阶段拦下（引擎侧没有针对 X/Z 的独立错误类型）
+  const horizontal = checkHorizontalRange(location);
+  if (!horizontal.ok) return { error: horizontal.reason };
+
+  // 高度越界同样提前拦：超出范围时生成必然失败，给出可读原因比让引擎抛错好
+  if (!isWithinWorldHeight(location)) {
+    return {
+      error: `高度 ${location.y} 超出世界范围（${WORLD_MIN_Y} 到 ${WORLD_MAX_Y}）`,
+    };
+  }
+
+  return { value: location };
 }

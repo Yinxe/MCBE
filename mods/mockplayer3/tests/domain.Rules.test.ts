@@ -2,7 +2,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeBotName, isValidBotName, validateBotName } from "../scripts/domain/Identity";
+import {
+  normalizeBotName,
+  isValidBotName,
+  validateBotName,
+} from "../scripts/domain/Identity";
 import {
   parseCoordString,
   toBlockLocation,
@@ -31,10 +35,14 @@ import {
   defaultEnabledModes,
   modeAliasMap,
 } from "../scripts/domain/Catalog";
-import { xpForNextLevel, totalXpForLevel, levelFromTotalXp } from "../scripts/domain/XpMath";
+import {
+  xpForNextLevel,
+  totalXpForLevel,
+  levelFromTotalXp,
+} from "../scripts/domain/XpMath";
 import { SharedPool } from "../scripts/domain/Pool";
 import { defaultConfig } from "../scripts/domain/Config";
-import { auxChunkCovered, mergeConfig } from "../scripts/domain/Config";
+import { mergeConfig } from "../scripts/domain/Config";
 import type { BotRecord } from "../scripts/domain/Record";
 import { CURRENT_RECORD_VERSION } from "../scripts/domain/RecordVersion";
 import { UNLIMITED_QUOTA } from "../scripts/domain/Config";
@@ -64,25 +72,60 @@ test("isValidBotName/validateBotName：非法形态矩阵", () => {
 
 test("parseCoordString：绝对/相对/混合/全角容错", () => {
   const origin = { x: 10, y: 64, z: -20 };
-  assert.deepEqual(parseCoordString("100 64 -200", origin).value, { x: 100, y: 64, z: -200 });
+  assert.deepEqual(parseCoordString("100 64 -200", origin).value, {
+    x: 100,
+    y: 64,
+    z: -200,
+  });
   assert.deepEqual(parseCoordString("~ ~ ~", origin).value, origin);
-  assert.deepEqual(parseCoordString("~10 ~-3 ~", origin).value, { x: 20, y: 61, z: -20 });
-  assert.deepEqual(parseCoordString("100　64，-200", origin).value, { x: 100, y: 64, z: -200 }, "全角空格/逗号");
-  assert.deepEqual(parseCoordString("【100，64，-200】", origin).value, { x: 100, y: 64, z: -200 }, "全角括号包裹");
-  assert.deepEqual(parseCoordString("(100, 64, -200)", origin).value, { x: 100, y: 64, z: -200 }, "半角括号+英文逗号");
-  assert.deepEqual(parseCoordString("100 64.5 -200.25", origin).value, { x: 100, y: 64.5, z: -200.25 }, "小数");
+  assert.deepEqual(parseCoordString("~10 ~-3 ~", origin).value, {
+    x: 20,
+    y: 61,
+    z: -20,
+  });
+  assert.deepEqual(
+    parseCoordString("100　64，-200", origin).value,
+    { x: 100, y: 64, z: -200 },
+    "全角空格/逗号",
+  );
+  assert.deepEqual(
+    parseCoordString("【100，64，-200】", origin).value,
+    { x: 100, y: 64, z: -200 },
+    "全角括号包裹",
+  );
+  assert.deepEqual(
+    parseCoordString("(100, 64, -200)", origin).value,
+    { x: 100, y: 64, z: -200 },
+    "半角括号+英文逗号",
+  );
+  assert.deepEqual(
+    parseCoordString("100 64.5 -200.25", origin).value,
+    { x: 100, y: 64.5, z: -200.25 },
+    "小数",
+  );
   assert.match(parseCoordString("", origin).error!, /为空/);
   assert.match(parseCoordString("1 2", origin).error!, /三个分量/);
   assert.match(parseCoordString("abc 2 3", origin).error!, /不是合法数字/);
 });
 
 test("几何工具：负半轴取整与朝向", () => {
-  assert.deepEqual(toBlockLocation({ x: -0.5, y: 64.9, z: -16.1 }), { x: -1, y: 64, z: -17 });
-  assert.deepEqual(toChunkLocation({ x: -0.5, y: 64, z: -0.5 }), { x: -1, y: -1 });
+  assert.deepEqual(toBlockLocation({ x: -0.5, y: 64.9, z: -16.1 }), {
+    x: -1,
+    y: 64,
+    z: -17,
+  });
+  assert.deepEqual(toChunkLocation({ x: -0.5, y: 64, z: -0.5 }), {
+    x: -1,
+    y: -1,
+  });
   const d = yawToDirection(0);
   assert.equal(Math.abs(d.x), 0, "-sin(0) 的 -0 与 0 数值等价");
   assert.equal(d.z, 1);
-  assert.equal(horizontalDistance({ x: 0, y: 99, z: 0 }, { x: 3, y: 0, z: 4 }), 5, "水平距离忽略 Y（F-14）");
+  assert.equal(
+    horizontalDistance({ x: 0, y: 99, z: 0 }, { x: 3, y: 0, z: 4 }),
+    5,
+    "水平距离忽略 Y（F-14）",
+  );
 });
 
 // ─── 权限（角色矩阵） ──
@@ -95,7 +138,10 @@ const op: Viewer = { key: "OP玩家", isOp: true };
 const named: Viewer = { key: "阿新", isOp: false };
 const listed: Viewer = { key: "老王", isOp: false };
 const plain: Viewer = { key: "路人", isOp: false };
-const rec = (ownerKey: string | null): BotRecord => ({ ...structuredClone(baseRecordFixture()), ownerKey });
+const rec = (ownerKey: string | null): BotRecord => ({
+  ...structuredClone(baseRecordFixture()),
+  ownerKey,
+});
 
 function baseRecordFixture(): BotRecord {
   return {
@@ -103,9 +149,11 @@ function baseRecordFixture(): BotRecord {
     botId: 1,
     name: "sim-a",
     ownerKey: null,
-    dimensionId: "o",
-    home: { position: { x: 0, y: 0, z: 0 }, yaw: 0, pitch: 0 },
-    respawnPoint: null,
+    position: { x: 0, y: 0, z: 0, dimensionId: "minecraft:overworld" },
+    respawnPoint: { x: 0, y: 0, z: 0, dimensionId: "minecraft:overworld" },
+    bodyRotation: { y: 0 },
+    headRotation: { x: 0, y: 0 },
+    chunkLoad: { mode: "none" },
     workMode: "none",
     switches: { sneaking: false, autoRespawn: false, ownerDownOffline: false },
     tags: [],
@@ -132,7 +180,11 @@ test("角色判定：OP ∨ 名单；查看含无主，管理无主仅管理员�
 
   assert.equal(canView(named, rec("阿新"), config), true, "主人可看");
   assert.equal(canView(plain, rec("阿新"), config), false, "他人有主不可看");
-  assert.equal(canView(plain, rec(null), config), true, "无主公开可看（供认领）");
+  assert.equal(
+    canView(plain, rec(null), config),
+    true,
+    "无主公开可看（供认领）",
+  );
 
   assert.equal(canManage(named, rec("阿新"), config), true);
   assert.equal(canManage(plain, rec("阿新"), config), false);
@@ -150,15 +202,36 @@ test("配额：覆盖→全局→管理员无限；0=禁止（中文明示）", 
     reason: "创建失败：路人 的假人配额已达上限（5 个），剩余 0 个",
   });
   assert.deepEqual(canCreate(plain, 4, config), { ok: true });
-  assert.deepEqual(canCreate(named, 4, config), { ok: true }, "在线覆盖不影响创建配额");
-  assert.equal(remainingQuota(2, 5, false), 3, "余量 = 配额 − 已建（归档 QuotaRules）");
-  assert.equal(remainingQuota(2, 5, true), -1, "管理员/无限回 -1（消息省略剩余段）");
+  assert.deepEqual(
+    canCreate(named, 4, config),
+    { ok: true },
+    "在线覆盖不影响创建配额",
+  );
+  assert.equal(
+    remainingQuota(2, 5, false),
+    3,
+    "余量 = 配额 − 已建（归档 QuotaRules）",
+  );
+  assert.equal(
+    remainingQuota(2, 5, true),
+    -1,
+    "管理员/无限回 -1（消息省略剩余段）",
+  );
   assert.equal(remainingOnlineQuota(1, UNLIMITED_QUOTA, false), -1);
 
-  const zero = { ...defaultConfig(), quotas: { create: 0, online: 3, perPlayer: {} } };
-  assert.deepEqual(canCreate(plain, 0, zero), { ok: false, reason: "管理员未给你开放假人创建配额" });
+  const zero = {
+    ...defaultConfig(),
+    quotas: { create: 0, online: 3, perPlayer: {} },
+  };
+  assert.deepEqual(canCreate(plain, 0, zero), {
+    ok: false,
+    reason: "管理员未给你开放假人创建配额",
+  });
 
-  assert.deepEqual(canGoOnline(named, 0, config), { ok: false, reason: "管理员未给你开放假人同时在线配额" });
+  assert.deepEqual(canGoOnline(named, 0, config), {
+    ok: false,
+    reason: "管理员未给你开放假人同时在线配额",
+  });
   assert.deepEqual(canGoOnline(plain, 3, config), {
     ok: false,
     reason: "同时在线已达上限（3个），剩余 0 个，请先下线部分假人",
@@ -179,7 +252,11 @@ test("目录派生：默认启用=全开（用户规格 2026-09-29 缺58，FR-W1
       .sort();
     assert.deepEqual(keys, base);
   }
-  assert.equal(isExperimentalMode("harvest_wood"), true, "资源采集·原木归实现性功能总闸");
+  assert.equal(
+    isExperimentalMode("harvest_wood"),
+    true,
+    "资源采集·原木归实现性功能总闸",
+  );
   assert.equal(isExperimentalMode("mine"), false, "非采集模式不受总闸管辖");
   assert.equal(modeAliasMap()["定点挖掘"], "mine");
   assert.equal(modeAliasMap()["fishing"], "fishing");
@@ -187,11 +264,27 @@ test("目录派生：默认启用=全开（用户规格 2026-09-29 缺58，FR-W1
 });
 
 test("isKnownMode：退场模式判拒（读盘边界回落 none），在目录模式与脏值矩阵各判对", () => {
-  assert.equal(isKnownMode("woodcut"), false, "砍树已由 harvest 族取代——滞留旧档的值必须判false");
-  assert.equal(isKnownMode("harvest"), false, "两级结构退役（对象即模式）——裸 harvest 不再是目录成员");
+  assert.equal(
+    isKnownMode("woodcut"),
+    false,
+    "砍树已由 harvest 族取代——滞留旧档的值必须判false",
+  );
+  assert.equal(
+    isKnownMode("harvest"),
+    false,
+    "两级结构退役（对象即模式）——裸 harvest 不再是目录成员",
+  );
   assert.equal(isKnownMode("harvest_wood"), true);
-  assert.equal(isKnownMode("harvest_leaves"), false, "树叶档已下架——滞留旧档的值必须判 false");
-  assert.equal(isKnownMode("harvest_dirt"), false, "泥土档已下架——滞留旧档的值必须判 false");
+  assert.equal(
+    isKnownMode("harvest_leaves"),
+    false,
+    "树叶档已下架——滞留旧档的值必须判 false",
+  );
+  assert.equal(
+    isKnownMode("harvest_dirt"),
+    false,
+    "泥土档已下架——滞留旧档的值必须判 false",
+  );
   assert.equal(isKnownMode("none"), true);
   assert.equal(isKnownMode(undefined), false);
   assert.equal(isKnownMode(null), false);
@@ -200,13 +293,41 @@ test("isKnownMode：退场模式判拒（读盘边界回落 none），在目录�
 });
 
 test("normalizeStoredWorkMode：旧代 harvest+harvestKind 折成对象即模式，目录外回落 none（缺48）", () => {
-  assert.equal(normalizeStoredWorkMode("harvest", "leaves"), "harvest_wood", "树叶已下架——旧 kind 折回默认 wood");
-  assert.equal(normalizeStoredWorkMode("harvest", "dirt"), "harvest_wood", "泥土已下架——旧 kind 折回默认 wood");
-  assert.equal(normalizeStoredWorkMode("harvest", null), "harvest_wood", "kind 缺失兜底 wood（旧默认口径）");
-  assert.equal(normalizeStoredWorkMode("harvest", "bogus"), "harvest_wood", "kind 非法同兜底");
-  assert.equal(normalizeStoredWorkMode("fishing", undefined), "fishing", "目录成员直通");
-  assert.equal(normalizeStoredWorkMode("woodcut", undefined), "none", "退场模式仍回落 none");
-  assert.equal(normalizeStoredWorkMode("harvest_wood", undefined), "harvest_wood", "新值幂等");
+  assert.equal(
+    normalizeStoredWorkMode("harvest", "leaves"),
+    "harvest_wood",
+    "树叶已下架——旧 kind 折回默认 wood",
+  );
+  assert.equal(
+    normalizeStoredWorkMode("harvest", "dirt"),
+    "harvest_wood",
+    "泥土已下架——旧 kind 折回默认 wood",
+  );
+  assert.equal(
+    normalizeStoredWorkMode("harvest", null),
+    "harvest_wood",
+    "kind 缺失兜底 wood（旧默认口径）",
+  );
+  assert.equal(
+    normalizeStoredWorkMode("harvest", "bogus"),
+    "harvest_wood",
+    "kind 非法同兜底",
+  );
+  assert.equal(
+    normalizeStoredWorkMode("fishing", undefined),
+    "fishing",
+    "目录成员直通",
+  );
+  assert.equal(
+    normalizeStoredWorkMode("woodcut", undefined),
+    "none",
+    "退场模式仍回落 none",
+  );
+  assert.equal(
+    normalizeStoredWorkMode("harvest_wood", undefined),
+    "harvest_wood",
+    "新值幂等",
+  );
 });
 
 // ─── 经验换算（公式分段边界） ──
@@ -218,8 +339,15 @@ test("XpMath：分段边界 15/16/30/31 与互逆", () => {
   assert.equal(xpForNextLevel(30), 112);
   assert.equal(xpForNextLevel(31), 121);
   for (const lv of [0, 1, 15, 16, 30, 31, 50]) {
-    assert.deepEqual(levelFromTotalXp(totalXpForLevel(lv)), { level: lv, progress: 0 }, `${lv} 级互逆`);
-    assert.deepEqual(levelFromTotalXp(totalXpForLevel(lv) + 3), { level: lv, progress: 3 });
+    assert.deepEqual(
+      levelFromTotalXp(totalXpForLevel(lv)),
+      { level: lv, progress: 0 },
+      `${lv} 级互逆`,
+    );
+    assert.deepEqual(levelFromTotalXp(totalXpForLevel(lv) + 3), {
+      level: lv,
+      progress: 3,
+    });
   }
   assert.deepEqual(levelFromTotalXp(-5), { level: 0, progress: 0 });
 });
@@ -263,7 +391,11 @@ test("SharedPool：独占取点防囤/结论归还/黑标/重扫去重/扫描标
   pool.releaseScanToken("10");
   assert.equal(pool.acquireScanToken("8"), true, "验主释放后他人可接管");
   pool.sweepScanToken(() => false); // 持标方"10"已失效→死标清扫
-  assert.equal(pool.acquireScanToken("11"), true, "sweep 清死标（下线/死亡兜底）");
+  assert.equal(
+    pool.acquireScanToken("11"),
+    true,
+    "sweep 清死标（下线/死亡兜底）",
+  );
   pool.sweepScanToken(() => true);
   assert.equal(pool.acquireScanToken("11"), true, "在场持标者不被 sweep 误伤");
   assert.equal(pool.acquireScanToken("12"), false);
@@ -285,7 +417,7 @@ test("SharedPool 死占用清扫（缺54）：botId 跨会话复用——前世�
   assert.equal(
     pool.claimWhere("7", () => true, 6),
     null,
-    "自己挡自己：入口即回 null，整池一个看不见"
+    "自己挡自己：入口即回 null，整池一个看不见",
   );
   assert.equal(pool.claim("8")!.key, "b", "他人认领不受影响（闸门是 per-bot）");
 
@@ -293,43 +425,30 @@ test("SharedPool 死占用清扫（缺54）：botId 跨会话复用——前世�
   assert.equal(
     pool.sweepClaims((owner) => owner === "8"),
     1,
-    "7 的死占用收回 1 个（8 在场不误撤）"
+    "7 的死占用收回 1 个（8 在场不误撤）",
   );
   assert.equal(pool.stats().claimed, 1, "只剩 8 的活占用");
-  assert.deepEqual(pool.freeKeys(), ["c", "a"], "收回的点回队尾（与 release ok 同轨）");
-  assert.equal(pool.claimWhere("7", () => true, 6)!.key, "c", "同 botId 下一世认领恢复");
+  assert.deepEqual(
+    pool.freeKeys(),
+    ["c", "a"],
+    "收回的点回队尾（与 release ok 同轨）",
+  );
+  assert.equal(
+    pool.claimWhere("7", () => true, 6)!.key,
+    "c",
+    "同 botId 下一世认领恢复",
+  );
 
   // 全判失效=全部收回（提前返回时遗留状态的批量自愈）
   assert.equal(
     pool.sweepClaims(() => false),
     2,
-    "两个死账一并收回"
+    "两个死账一并收回",
   );
   assert.equal(pool.stats().free, 3, "点位全部回到空闲队列");
   assert.equal(
     pool.sweepClaims(() => false),
     0,
-    "无占用时幂等零操作"
+    "无占用时幂等零操作",
   );
-});
-
-// ─── 辅助常加载半径（模拟4/6/8 档位） ──
-
-test("auxTickingRadius：默认4；仅 0/4/6/8 合法，其余回退默认", () => {
-  assert.equal(defaultConfig().auxTickingRadius, 4);
-  assert.equal(mergeConfig({ auxTickingRadius: 0 }).auxTickingRadius, 0);
-  assert.equal(mergeConfig({ auxTickingRadius: 6 }).auxTickingRadius, 6);
-  assert.equal(mergeConfig({ auxTickingRadius: 8 }).auxTickingRadius, 8);
-  assert.equal(mergeConfig({ auxTickingRadius: 5 }).auxTickingRadius, 4, "非档位值回退");
-  assert.equal(mergeConfig({ auxTickingRadius: "4" }).auxTickingRadius, 4, "字符串形态回退");
-  assert.equal(mergeConfig({}).auxTickingRadius, 4, "缺字段按默认补");
-});
-
-test("auxChunkCovered：r=4 圆档足迹实占 49 区块列（归档实测口径）", () => {
-  let n = 0;
-  for (let dx = -4; dx <= 4; dx++) for (let dz = -4; dz <= 4; dz++) if (auxChunkCovered(dx, dz, 4)) n++;
-  assert.equal(n, 49);
-  assert.equal(auxChunkCovered(0, 0, 4), true, "中心区块恒覆盖");
-  assert.equal(auxChunkCovered(3, 3, 4), false, "四角剔除");
-  assert.equal(auxChunkCovered(4, 0, 4), true, "正方向到界");
 });

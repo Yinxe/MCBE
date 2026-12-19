@@ -1,0 +1,107 @@
+{
+  "format_version": "1.21.100",
+  "minecraft:entity": {
+    "description": {
+      "identifier": "mockplayer3:ticking",
+      "is_spawnable": false,
+      "is_summonable": true,
+      "is_experimental": false
+    },
+    "component_groups": {
+      "mp3_radius_2": {
+        "minecraft:tick_world": {
+          "radius": 2,
+          "never_despawn": true
+        }
+      },
+      "mp3_radius_3": {
+        "minecraft:tick_world": {
+          "radius": 3,
+          "never_despawn": true
+        }
+      },
+      "mp3_radius_4": {
+        "minecraft:tick_world": {
+          "radius": 4,
+          "never_despawn": true
+        }
+      },
+      "mp3_radius_5": {
+        "minecraft:tick_world": {
+          "radius": 5,
+          "never_despawn": true
+        }
+      },
+      "mp3_radius_6": {
+        "minecraft:tick_world": {
+          "radius": 6,
+          "never_despawn": true
+        }
+      }
+    },
+    "components": {
+      "minecraft:physics": {
+        "has_gravity": false,
+        "has_collision": false
+      },
+      "minecraft:collision_box": {
+        "width": 0.1,
+        "height": 0.1
+      },
+      "minecraft:health": {
+        "value": 100,
+        "max": 100
+      },
+      "minecraft:damage_sensor": {
+        "triggers": [
+          {
+            "cause": "all",
+            "deals_damage": "no"
+          }
+        ]
+      },
+      "minecraft:pushable": {
+        "is_pushable": false,
+        "is_pushable_by_piston": false
+      },
+      "minecraft:type_family": {
+        "family": ["mockplayer3_ticking", "parrot_tame"]
+      },
+      "minecraft:nameable": {},
+      "minecraft:persistent": {},
+      "minecraft:inventory": {
+        "container_type": "inventory",
+        "inventory_size": 27,
+        "private": true,
+        "can_be_siphoned_from": false
+      }
+    },
+    "events": {
+      "mockplayer3:set_r2": {
+        "add": {
+          "component_groups": ["mp3_radius_2"]
+        }
+      },
+      "mockplayer3:set_r3": {
+        "add": {
+          "component_groups": ["mp3_radius_3"]
+        }
+      },
+      "mockplayer3:set_r4": {
+        "add": {
+          "component_groups": ["mp3_radius_4"]
+        }
+      },
+      "mockplayer3:set_r5": {
+        "add": {
+          "component_groups": ["mp3_radius_5"]
+        }
+      },
+      "mockplayer3:set_r6": {
+        "add": {
+          "component_groups": ["mp3_radius_6"]
+        }
+      }
+    }
+  }
+}

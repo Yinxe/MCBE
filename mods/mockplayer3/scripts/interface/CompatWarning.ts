@@ -3,7 +3,7 @@
 // 能力与数据格式不变但存放位置不同，须让玩家当场知道。维度可用时不订阅、不打扰。
 
 import { system, world } from "@minecraft/server";
-import { customDimensionFailure } from "../engine/Rig";
+import { customDimensionFailure } from "../engine/Compat";
 import { dimensionFailureNotice } from "../domain/Compat";
 import { services } from "../Composition";
 
@@ -25,6 +25,9 @@ export function installCompatWarning(): void {
     if (warned.has(playerName)) return;
     warned.add(playerName);
     // 私信经通知闸门（玩家可自关）；送达失败不重试，建档命令还会再报一次
-    system.runTimeout(() => services.ops.notifyPlayer(playerName, notice, "error"), WARN_DELAY_TICKS);
+    system.runTimeout(
+      () => services.ops.notifyPlayer(playerName, notice, "error"),
+      WARN_DELAY_TICKS,
+    );
   });
 }

@@ -12,24 +12,44 @@ import {
   validateByVersion,
 } from "../scripts/domain/RecordVersion";
 
-/** 当前结构记录夹具（createRecord 产物，必然是合法 v2）。 */
+/** 当前结构记录夹具（createRecord 产物，必然是合法 v3）。 */
 function currentRecord(): BotRecord {
   const { record } = createRecord({
     botId: 7,
     rawName: "矿工",
     ownerKey: "阿新",
-    home: { position: { x: 10, y: 64, z: -20 }, yaw: 90, pitch: -10 },
-    dimensionId: "minecraft:overworld",
+    position: { x: 10, y: 64, z: -20, dimensionId: "minecraft:overworld" },
+    bodyYaw: 90,
+    headPitch: -10,
     regionId: "mockplayer3:default:0:0",
     now: 1000,
   });
   return record;
 }
 
-/** 去掉版本号与 v2 才要求齐全的字段，模拟引入版本号之前的历史记录。 */
+/**
+ * v1 记录夹具：**真实的旧形状**（家点 + 记录级维度），不是当前形状删几个字段。
+ *
+ * 用当前形状删字段会让 v1 校验面对 position/chunkLoad 这类 v1 时代不存在的字段，
+ * 测出来的「v1 容忍度」是假的。
+ */
 function legacyRecord(): Record<string, unknown> {
-  const record = JSON.parse(JSON.stringify(currentRecord())) as Record<string, unknown>;
-  delete record[RECORD_VERSION_FIELD];
+  const record: Record<string, unknown> = {
+    botId: 7,
+    name: "sim-矿工",
+    ownerKey: "阿新",
+    dimensionId: "minecraft:overworld",
+    home: { position: { x: 10, y: 64, z: -20 }, yaw: 90, pitch: -10 },
+    respawnPoint: null,
+    workMode: "none",
+    switches: { sneaking: false, autoRespawn: false },
+    tags: [],
+    inventoryRef: { regionId: "mockplayer3:default:0:0" },
+    experience: { level: 0, progress: 0, totalXp: 0 },
+    effects: [],
+    createdAt: 1000,
+    updatedAt: 2000,
+  };
   delete record.declaredOnline;
   delete record.resumeOnRestart;
   delete record.deathMark;
@@ -45,11 +65,14 @@ function legacyRecord(): Record<string, unknown> {
 
 test("detectVersion：缺版本字段 = v1（引入版本号之前的历史记录）", () => {
   const detected = detectVersion(legacyRecord());
-  assert.deepEqual({ ok: detected.ok, version: detected.version, tooNew: detected.tooNew }, {
-    ok: true,
-    version: 1,
-    tooNew: false,
-  });
+  assert.deepEqual(
+    { ok: detected.ok, version: detected.version, tooNew: detected.tooNew },
+    {
+      ok: true,
+      version: 1,
+      tooNew: false,
+    },
+  );
 });
 
 test("detectVersion：当前版本按原值返回", () => {
@@ -69,7 +92,10 @@ test("detectVersion：非正整数版本判非法", () => {
 });
 
 test("detectVersion：高于当前版本判过新（降级场景），不删不改", () => {
-  const detected = detectVersion({ ...currentRecord(), [RECORD_VERSION_FIELD]: CURRENT_RECORD_VERSION + 1 });
+  const detected = detectVersion({
+    ...currentRecord(),
+    [RECORD_VERSION_FIELD]: CURRENT_RECORD_VERSION + 1,
+  });
   assert.equal(detected.ok, false);
   assert.equal(detected.tooNew, true);
   assert.match(detected.reason, /高于当前支持/);
@@ -85,10 +111,22 @@ test("detectVersion：非对象值直接判非法", () => {
 
 test("needsMigration：历史记录与低版本为真，当前/过新/非法为假", () => {
   assert.equal(needsMigration(legacyRecord()), true, "缺版本字段");
-  assert.equal(needsMigration({ ...currentRecord(), [RECORD_VERSION_FIELD]: 1 }), true, "显式 v1");
+  assert.equal(
+    needsMigration({ ...currentRecord(), [RECORD_VERSION_FIELD]: 1 }),
+    true,
+    "显式 v1",
+  );
   assert.equal(needsMigration(currentRecord()), false, "当前版本");
-  assert.equal(needsMigration({ ...currentRecord(), [RECORD_VERSION_FIELD]: 99 }), false, "过新由调用方先判错");
-  assert.equal(needsMigration({ [RECORD_VERSION_FIELD]: "坏" }), false, "非法版本由调用方先判错");
+  assert.equal(
+    needsMigration({ ...currentRecord(), [RECORD_VERSION_FIELD]: 99 }),
+    false,
+    "过新由调用方先判错",
+  );
+  assert.equal(
+    needsMigration({ [RECORD_VERSION_FIELD]: "坏" }),
+    false,
+    "非法版本由调用方先判错",
+  );
 });
 
 // ─── validateByVersion ──
@@ -139,7 +177,9 @@ test("validateByVersion：v2 四个不变量各自生效", () => {
   const withHarvestKind = { ...currentRecord(), harvestKind: "mine" };
   const harvestChecked = validateByVersion(withHarvestKind, 2);
   assert.equal(harvestChecked.ok, false);
-  assert.ok(harvestChecked.errors.some((error) => error.includes("harvestKind")));
+  assert.ok(
+    harvestChecked.errors.some((error) => error.includes("harvestKind")),
+  );
 
   // workMode 必须是目录内 id
   const unknownMode = { ...currentRecord(), workMode: "定点挖掘" };

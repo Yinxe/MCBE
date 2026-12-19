@@ -8,21 +8,34 @@
 // 不可用（低版本无自定义维度 API）取末地远点 (300000,0,300000)；升级后由归位流程迁回首选。
 
 import { ItemStack } from "@minecraft/server";
-import { chunkFromAnchor, ItemStorage, regionId, shortDimension, type StoredRegion } from "@mc-toolchain/nbt-data-storage";
+import {
+  chunkFromAnchor,
+  ItemStorage,
+  regionId,
+  shortDimension,
+  type StoredRegion,
+} from "@mc-toolchain/nbt-data-storage";
 import { FALLBACK_STORAGE_ANCHOR, storageAnchorFor } from "../domain/Compat";
 import type { EquipSlotName, StorageBinding } from "../domain/Record";
-import { CURRENT_BINDING_VERSION, EQUIP_SLOT_NAMES, INVENTORY_SIZE } from "../domain/Record";
+import {
+  CURRENT_BINDING_VERSION,
+  EQUIP_SLOT_NAMES,
+  INVENTORY_SIZE,
+} from "../domain/Record";
 import { planBindingCarry } from "../domain/StorageCarry";
 import { clock } from "./Clock";
 import type { RecordStore } from "./RecordStore";
-import { customDimensionAvailable } from "./Rig";
+import { customDimensionAvailable } from "./Compat";
 
 /** 仓区常加载重挂最小间隔（tick）：容量不足时避免每次探活都刷告警 */
 const TICKING_RETRY_TICKS = 20;
 
 /** 兼容锚点对应的区域 id（与 ItemStorage 内部同一算法；只算 id，不触世界） */
 function fallbackRegionId(): string {
-  const { cx, cz } = chunkFromAnchor(FALLBACK_STORAGE_ANCHOR.anchor.x, FALLBACK_STORAGE_ANCHOR.anchor.z);
+  const { cx, cz } = chunkFromAnchor(
+    FALLBACK_STORAGE_ANCHOR.anchor.x,
+    FALLBACK_STORAGE_ANCHOR.anchor.z,
+  );
   return regionId(shortDimension(FALLBACK_STORAGE_ANCHOR.dimension), cx, cz);
 }
 
@@ -126,17 +139,21 @@ export class ItemVault {
     // 严格按 regionId 取源区域：寻不到说明记录已失，绝不回落到当次锚点读错仓
     const source = this.storageOf(binding.regionId);
     if (!source) {
-      console.error(`[mockplayer3] 兼容仓 ${binding.regionId} 区域记录缺失，bot=${botId} 归位跳过`);
+      console.error(
+        `[mockplayer3] 兼容仓 ${binding.regionId} 区域记录缺失，bot=${botId} 归位跳过`,
+      );
       return null;
     }
     if (!this.probeReady(source) || !this.probeReady(target)) {
-      console.warn(`[mockplayer3] 兼容仓归位暂缓 bot=${botId}：源或目标区域区块未加载`);
+      console.warn(
+        `[mockplayer3] 兼容仓归位暂缓 bot=${botId}：源或目标区域区块未加载`,
+      );
       return null;
     }
     const plan = planBindingCarry<ItemStack>(
       binding,
       (slotId) => source.read(slotId),
-      (item) => item.typeId !== PLACEHOLDER_TYPE
+      (item) => item.typeId !== PLACEHOLDER_TYPE,
     );
     const targetBinding: StorageBinding = {
       bindingVersion: CURRENT_BINDING_VERSION,
@@ -161,16 +178,22 @@ export class ItemVault {
     } catch (e: any) {
       // 回滚：副本丢弃即可，源物品一步未动；回滚失败只留孤儿副本（占容量，不丢数据）
       let leftovers = 0;
-      for (const slotId of written) if (target.take(slotId) === undefined) leftovers++;
+      for (const slotId of written)
+        if (target.take(slotId) === undefined) leftovers++;
       console.error(
         `[mockplayer3] 兼容仓归位失败 bot=${botId}，已回滚目标仓：${e?.message ?? e}` +
-          (leftovers > 0 ? `（${leftovers} 个目标槽回滚失败，留作孤儿副本）` : "")
+          (leftovers > 0
+            ? `（${leftovers} 个目标槽回滚失败，留作孤儿副本）`
+            : ""),
       );
       return null;
     }
     this.adoptBinding(botId, targetBinding);
     let stuck = 0;
-    for (const slotId of [...Object.values(binding.inv), ...Object.values(binding.equip)]) {
+    for (const slotId of [
+      ...Object.values(binding.inv),
+      ...Object.values(binding.equip),
+    ]) {
       try {
         if (!source.remove(slotId)) stuck++;
       } catch {
@@ -179,16 +202,25 @@ export class ItemVault {
     }
     if (stuck > 0) {
       // 源槽残留：绑定表已切走，无人再引用，只占旧仓容量（巡检可回收）
-      console.warn(`[mockplayer3] 兼容仓归位后源槽残留 ${stuck} 个（bot=${botId}，仅占容量）`);
+      console.warn(
+        `[mockplayer3] 兼容仓归位后源槽残留 ${stuck} 个（bot=${botId}，仅占容量）`,
+      );
     }
-    return { regionId: target.regionId, moved: written.length, skipped: plan.skipped };
+    return {
+      regionId: target.regionId,
+      moved: written.length,
+      skipped: plan.skipped,
+    };
   }
 
   /** 该假人是否绑过仓槽（有槽位才谈得上"读不到≠没有"——新假人零槽不拦） */
   hasStoredSlots(botId: number): boolean {
     const binding = this.bindings.get(botId) ?? this.store.loadBinding(botId);
     if (!binding) return false;
-    return Object.keys(binding.inv).length > 0 || Object.keys(binding.equip).length > 0;
+    return (
+      Object.keys(binding.inv).length > 0 ||
+      Object.keys(binding.equip).length > 0
+    );
   }
 
   /** 公开读绑定表（面板/迁移对账用） */
@@ -229,7 +261,11 @@ export class ItemVault {
   }
 
   /** 装备单槽写入并回执成功与否（区域不可用或写入失败 = false） */
-  saveEquipSlot(botId: number, slot: EquipSlotName, item: ItemStack | null): boolean {
+  saveEquipSlot(
+    botId: number,
+    slot: EquipSlotName,
+    item: ItemStack | null,
+  ): boolean {
     const binding = this.bindingOf(botId);
     const storage = binding && this.storageOf(binding.regionId);
     if (!binding || !storage) return false;
@@ -245,7 +281,8 @@ export class ItemVault {
     if (!binding || !storage) return;
     let changed = false;
     for (let i = 0; i < Math.min(items.length, INVENTORY_SIZE); i++) {
-      changed = this.writeSlot(storage, binding, i, items[i] ?? null).bound || changed;
+      changed =
+        this.writeSlot(storage, binding, i, items[i] ?? null).bound || changed;
     }
     if (changed) this.persist(botId, binding);
   }
@@ -277,7 +314,13 @@ export class ItemVault {
     if (!binding || !storage) return;
     let changed = false;
     for (let i = 0; i < EQUIP_SLOT_NAMES.length && i < equipment.length; i++) {
-      changed = this.writeEquipSlot(storage, binding, EQUIP_SLOT_NAMES[i]!, equipment[i] ?? null).bound || changed;
+      changed =
+        this.writeEquipSlot(
+          storage,
+          binding,
+          EQUIP_SLOT_NAMES[i]!,
+          equipment[i] ?? null,
+        ).bound || changed;
     }
     if (changed) this.persist(botId, binding);
   }
@@ -337,7 +380,9 @@ export class ItemVault {
   }
 
   /** 读装备五槽（占位/空 → 键缺失）；全空或未绑定返回 undefined */
-  readEquipment(botId: number): Partial<Record<EquipSlotName, ItemStack>> | undefined {
+  readEquipment(
+    botId: number,
+  ): Partial<Record<EquipSlotName, ItemStack>> | undefined {
     const binding = this.bindings.get(botId) ?? this.store.loadBinding(botId);
     if (!binding) return undefined;
     const storage = this.storageOf(binding.regionId);
@@ -373,7 +418,10 @@ export class ItemVault {
     if (binding) {
       const storage = this.storageOf(binding.regionId);
       if (storage) {
-        const all = [...Object.values(binding.inv), ...Object.values(binding.equip)];
+        const all = [
+          ...Object.values(binding.inv),
+          ...Object.values(binding.equip),
+        ];
         for (const sid of all) {
           const item = storage.take(sid);
           if (item && item.typeId !== PLACEHOLDER_TYPE) out.push(item);
@@ -395,16 +443,24 @@ export class ItemVault {
     if (this.region) return this.region;
     const anchor = storageAnchorFor(customDimensionAvailable());
     try {
-      this.region = ItemStorage.register({ dimension: anchor.dimension, anchor: anchor.anchor, baseY: anchor.baseY });
+      this.region = ItemStorage.register({
+        dimension: anchor.dimension,
+        anchor: anchor.anchor,
+        baseY: anchor.baseY,
+      });
       this.fallbackInUse = anchor === FALLBACK_STORAGE_ANCHOR;
       this.registerError = null;
       if (this.fallbackInUse) {
         const { x, y, z } = anchor.anchor;
-        console.warn(`[mockplayer3] 测试维度不可用，物品仓改用末地兼容锚点 ${anchor.dimension} (${x}, ${y}, ${z})`);
+        console.warn(
+          `[mockplayer3] 测试维度不可用，物品仓改用末地兼容锚点 ${anchor.dimension} (${x}, ${y}, ${z})`,
+        );
       }
     } catch (e: any) {
       this.registerError = String(e?.message ?? e);
-      console.error(`[mockplayer3] NBT 物品存储注册失败: ${this.registerError}`);
+      console.error(
+        `[mockplayer3] NBT 物品存储注册失败: ${this.registerError}`,
+      );
     }
     return this.region;
   }
@@ -477,14 +533,19 @@ export class ItemVault {
     storage: StoredRegion,
     binding: StorageBinding,
     slot: number,
-    item: ItemStack | null
+    item: ItemStack | null,
   ): SlotWriteResult {
     const key = String(slot);
     const bound = binding.inv[key];
     if (!item) {
       // 空位：已绑定写占位保持绑定；未绑定无操作（无需写入即算成功）
       if (bound === undefined) return { bound: false, ok: true };
-      const ok = this.writeOrLog(storage, bound, new ItemStack(PLACEHOLDER_TYPE, 1), `背包占位 slot=${slot}`);
+      const ok = this.writeOrLog(
+        storage,
+        bound,
+        new ItemStack(PLACEHOLDER_TYPE, 1),
+        `背包占位 slot=${slot}`,
+      );
       return { bound: false, ok };
     }
     if (bound !== undefined) {
@@ -496,7 +557,9 @@ export class ItemVault {
       binding.inv[key] = ref.slotId;
       return { bound: true, ok: true };
     }
-    console.error(`[mockplayer3] 背包存储失败 slot=${slot}（区域满或区块未加载）`);
+    console.error(
+      `[mockplayer3] 背包存储失败 slot=${slot}（区域满或区块未加载）`,
+    );
     return { bound: false, ok: false };
   }
 
@@ -504,12 +567,17 @@ export class ItemVault {
     storage: StoredRegion,
     binding: StorageBinding,
     slot: EquipSlotName,
-    item: ItemStack | null
+    item: ItemStack | null,
   ): SlotWriteResult {
     const bound = binding.equip[slot];
     if (!item) {
       if (bound === undefined) return { bound: false, ok: true };
-      const ok = this.writeOrLog(storage, bound, new ItemStack(PLACEHOLDER_TYPE, 1), `装备占位 ${slot}`);
+      const ok = this.writeOrLog(
+        storage,
+        bound,
+        new ItemStack(PLACEHOLDER_TYPE, 1),
+        `装备占位 ${slot}`,
+      );
       return { bound: false, ok };
     }
     if (bound !== undefined) {
@@ -526,7 +594,12 @@ export class ItemVault {
   }
 
   /** 覆写已有槽；@returns 写入是否成功（失败已记日志） */
-  private writeOrLog(storage: StoredRegion, slotId: number, item: ItemStack, label: string): boolean {
+  private writeOrLog(
+    storage: StoredRegion,
+    slotId: number,
+    item: ItemStack,
+    label: string,
+  ): boolean {
     const r = storage.write(slotId, item);
     if (!r.ok) {
       console.error(`[mockplayer3] ${label} 失败: ${r.error ?? "未知错误"}`);

@@ -182,7 +182,14 @@ export function registerCommands(registry: CustomCommandRegistry, specs: readonl
         }
       );
     } catch (e: any) {
-      console.error(`[mockplayer3] 命令注册失败 ${spec.name}: ${e?.message ?? e}`);
+      const message = String(e?.message ?? e);
+      // **`/reload` 时命令已在注册表里，无法改参数**：这不是失败——命令本就可用。
+      // 当成错误刷日志会让每次重载都看着像出故障，也会掩盖真正注册失败的条目
+      if (/during reload/i.test(message)) {
+        console.info(`[mockplayer3] 命令 ${spec.name} 已在注册表中（重载期沿用旧注册）`);
+        return;
+      }
+      console.error(`[mockplayer3] 命令注册失败 ${spec.name}: ${message}`);
     }
   }
 }

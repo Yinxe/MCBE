@@ -53,7 +53,11 @@ export class EntityGateway {
   resolveBot(botId: number, knownEntityId?: string): SimulatedPlayer | null {
     const cached = this.cache.get(botId);
     const now = clock.now();
-    if (cached && now - cached.atTick <= CACHE_TTL_TICKS && (!cached.entity || this.isAlive(cached.entity))) {
+    if (
+      cached &&
+      now - cached.atTick <= CACHE_TTL_TICKS &&
+      (!cached.entity || this.isAlive(cached.entity))
+    ) {
       if (cached.entity || !knownEntityId) return cached.entity;
     }
     const name = this.names.get(botId);
@@ -74,7 +78,8 @@ export class EntityGateway {
       // 世界初期等瞬态异常：本次不缓存（下 tick 重试）
       return null;
     }
-    if (hit || !knownEntityId) this.cache.set(botId, { entity: hit, atTick: now });
+    if (hit || !knownEntityId)
+      this.cache.set(botId, { entity: hit, atTick: now });
     return hit;
   }
 
@@ -86,7 +91,9 @@ export class EntityGateway {
   nameBlockers(name: string): Player[] {
     try {
       const exact = world.getPlayers({ name });
-      const ghosts = world.getPlayers({ tags: [BOT_MARKER_TAG] }).filter((p) => p.name.startsWith(`${name}(`));
+      const ghosts = world
+        .getPlayers({ tags: [BOT_MARKER_TAG] })
+        .filter((p) => p.name.startsWith(`${name}(`));
       return exact.length > 0 ? [exact[0]!, ...ghosts] : ghosts;
     } catch {
       return [];
@@ -182,6 +189,36 @@ export class EntityGateway {
       return out;
     }
     return out;
+  }
+
+  /**
+   * 取某维度内全部**真人**所在区块（视图观测用）。
+   *
+   * 只回区块坐标，不回实体：视图只需要「哪些格子有玩家」，不需要碰实体。
+   * 假人不计入——它们自己就在图中心附近，标成「玩家」会误导。
+   */
+  realPlayerChunks(
+    dimensionId: string,
+  ): Array<{ chunkX: number; chunkZ: number }> {
+    const chunks: Array<{ chunkX: number; chunkZ: number }> = [];
+    try {
+      for (const player of world.getPlayers()) {
+        try {
+          if (this.isBot(player)) continue;
+          if (player.dimension.id !== dimensionId) continue;
+          const loc = player.location;
+          chunks.push({
+            chunkX: Math.floor(loc.x / 16),
+            chunkZ: Math.floor(loc.z / 16),
+          });
+        } catch {
+          // 单个玩家读取失败不影响整体观测
+        }
+      }
+    } catch {
+      // 玩家列表不可用时返回空表：退化为纯档位推导
+    }
+    return chunks;
   }
 
   /** 失效单条缓存（死亡/重生/对账点调用） */

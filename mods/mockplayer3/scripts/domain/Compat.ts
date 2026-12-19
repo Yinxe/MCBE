@@ -1,17 +1,15 @@
-// ─── 版本兼容（domain 纯逻辑） ──────────────────────────────────
-// 自定义维度 API（StartupEvent.dimensionRegistry.registerCustomDimension）自
-// MIN_CUSTOM_DIMENSION_VERSION 起才提供；更低的客户端该字段是 undefined，测试维度建不出来。
-// 此时走兼容锚点：物品仓改存末地远点，假人改由模块级 spawnSimulatedPlayer 生成；
-// 升级到支持版本后物品仓自动迁回测试维度。常加载能力由 TickingAreas 独立提供，
-// 其 API（world.tickingAreaManager）自游戏 1.21.130 起存在——manifest 的 min_engine_version 不得低于它。
-// 本模块只做纯判断与文案；探测与日志在 engine/Rig。
+// ─── 维度兼容（domain 纯逻辑） ──────────────────────────────────
+// 测试维度由**行为包 JSON 声明**（`behavior_packs/<包>/dimensions/*.json`），随包加载，
+// 在 `min_engine_version` 声明的版本上即可用——不再有「脚本注册 API 首次可用版本」这道门禁。
+//
+// 仍保留一个「不可用」分支：维度随包加载失败（包未启用、清单损坏）时物品仓要退到末地兼容
+// 锚点，假人仍可正常生成。成因只剩一种：当次取不到。
+//
+// 本模块只做纯判断与文案；探测在 engine/Compat。
 
 import type { Vec3 } from "./Coords";
 
-/** 自定义维度 API 首次可用的游戏版本 */
-export const MIN_CUSTOM_DIMENSION_VERSION = "1.26.20";
-
-/** 测试维度 id（唯一真源：Rig.TEST_DIMENSION 与首选仓锚点都取自它） */
+/** 测试维度 id（唯一真源：行为包 dimensions/*.json 与首选仓锚点都取自它） */
 export const TEST_DIMENSION_ID = "mockplayer:test";
 
 /** 物品仓锚点：维度 + 锚点坐标（所在区块即存储地址）+ 最底层木桶 Y */
@@ -43,7 +41,7 @@ export const FALLBACK_STORAGE_ANCHOR: StorageAnchor = {
 
 /**
  * 按测试维度可用性选择物品仓锚点。
- * @param dimensionAvailable - 测试维度当次可用（Rig.customDimensionAvailable 为真）
+ * @param dimensionAvailable - 测试维度当次可用（engine/Compat.customDimensionAvailable 为真）
  * @returns 可用取首选锚点，否则取末地兼容锚点
  */
 export function storageAnchorFor(dimensionAvailable: boolean): StorageAnchor {
@@ -62,11 +60,11 @@ export function isTestDimensionRegion(regionId: string): boolean {
 
 /**
  * 维度不可用成因。
- * - api-missing：客户端脚本面没有该 API（版本过低）
- * - register-failed：注册调用抛错（引擎原文见 detail）
- * - not-loaded：注册过但当次载入不可见（/reload 后进入等）
+ *
+ * **只剩一种**：当次取不到。维度由行为包声明、随包加载，不存在「版本不支持该 API」与
+ * 「脚本注册抛错」两种历史成因。
  */
-export type DimensionFailureKind = "api-missing" | "register-failed" | "not-loaded";
+export type DimensionFailureKind = "not-loaded";
 
 /** 维度不可用成因与引擎原文 */
 export interface DimensionFailureInfo {
@@ -75,14 +73,11 @@ export interface DimensionFailureInfo {
   detail: string | null;
 }
 
-/** 版本门禁要求的短句（拼进各条提示，避免版本号多处漂移） */
-const VERSION_REQUIREMENT = `本包至少需要 ${MIN_CUSTOM_DIMENSION_VERSION}（世界需开启 Beta APIs）`;
-
 /** 兼容模式说明（维度不可用时的实际行为；常加载与其余能力不依赖测试维度） */
 const FALLBACK_NOTE =
   `已启用兼容模式：物品仓改存末地 ` +
   `(${FALLBACK_STORAGE_ANCHOR.anchor.x}, ${FALLBACK_STORAGE_ANCHOR.anchor.y}, ${FALLBACK_STORAGE_ANCHOR.anchor.z})` +
-  `，假人改由模块级方式生成；/mp:test 传送测试维度不可用，升级后自动迁回测试维度`;
+  `，假人仍可正常生成；/mp:test 不可用`;
 
 /**
  * 维度不可用的玩家可见说明（不含色码，调用方自行着色）。
@@ -90,15 +85,12 @@ const FALLBACK_NOTE =
  * @param detail - 引擎异常原文（可空）
  * @returns 中文说明
  */
-export function dimensionFailureNotice(kind: DimensionFailureKind, detail: string | null): string {
-  switch (kind) {
-    case "api-missing":
-      return `当前游戏版本不支持自定义维度，${VERSION_REQUIREMENT}；${FALLBACK_NOTE}`;
-    case "register-failed":
-      return `自定义维度注册失败，${VERSION_REQUIREMENT}${detail ? `；引擎原文：${detail}` : ""}；${FALLBACK_NOTE}`;
-    case "not-loaded":
-      return `自定义维度当次未载入${detail ? `（${detail}）` : ""}；${FALLBACK_NOTE}；若刚执行过 /reload，请完整重启世界`;
-  }
+export function dimensionFailureNotice(
+  kind: DimensionFailureKind,
+  detail: string | null,
+): string {
+  const tail = detail ? `（${detail}）` : "";
+  return `测试维度当次不可用${tail}；它由行为包 dimensions/ 声明并随包加载，请确认模组包已启用${FALLBACK_NOTE}`;
 }
 
 /**
@@ -109,12 +101,14 @@ export function dimensionFailureNotice(kind: DimensionFailureKind, detail: strin
  * @param registerError - 木桶阵列注册异常原文（无则 null）
  * @returns 中文原因
  */
-export function storageUnavailableReason(dimension: DimensionFailureInfo | null, registerError: string | null): string {
-  if (dimension?.kind === "not-loaded") {
+export function storageUnavailableReason(
+  dimension: DimensionFailureInfo | null,
+  registerError: string | null,
+): string {
+  if (dimension) {
     const tail = registerError ? `；物品仓注册失败：${registerError}` : "";
-    return `${dimensionFailureNotice("not-loaded", dimension.detail)}${tail}`;
+    return `${dimensionFailureNotice(dimension.kind, dimension.detail)}${tail}`;
   }
   if (registerError) return `物品存储未就绪：${registerError}`;
-  if (dimension) return `物品存储未就绪（${dimensionFailureNotice(dimension.kind, dimension.detail)}）`;
   return "物品存储未就绪，稍后再试";
 }

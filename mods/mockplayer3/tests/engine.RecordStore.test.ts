@@ -6,8 +6,14 @@ import "./stubs/MinecraftRuntime"; // 必须首行：@minecraft/* 只发 d.ts
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { CURRENT_RECORD_VERSION, RECORD_VERSION_FIELD } from "../scripts/domain/RecordVersion";
-import { recordBackupKey, parseBackupKey } from "../scripts/domain/RecordBackup";
+import {
+  CURRENT_RECORD_VERSION,
+  RECORD_VERSION_FIELD,
+} from "../scripts/domain/RecordVersion";
+import {
+  recordBackupKey,
+  parseBackupKey,
+} from "../scripts/domain/RecordBackup";
 
 /** DP 替身世界：键 → 值（字符串为 JSON 原文） */
 const dp = new Map<string, unknown>();
@@ -25,14 +31,20 @@ const fakeWorld = {
 };
 
 // 在 RecordStore 被 require 之前把桩导出换成替身世界
-const moduleCache = (require as unknown as { cache: Record<string, { exports: unknown }> }).cache;
+const moduleCache = (
+  require as unknown as { cache: Record<string, { exports: unknown }> }
+).cache;
 moduleCache["@minecraft/server"] = { exports: { world: fakeWorld } };
 
-const { RecordStore } = require("../scripts/engine/RecordStore") as typeof import("../scripts/engine/RecordStore");
-const { SaveGate } = require("../scripts/engine/SaveGate") as typeof import("../scripts/engine/SaveGate");
+const { RecordStore } =
+  require("../scripts/engine/RecordStore") as typeof import("../scripts/engine/RecordStore");
+const { SaveGate } =
+  require("../scripts/engine/SaveGate") as typeof import("../scripts/engine/SaveGate");
 
 /** 引入版本号之前的历史记录：缺 recordVersion，带 sanitize 时代要修补的毛病。 */
-function legacyRecord(over: Record<string, unknown> = {}): Record<string, unknown> {
+function legacyRecord(
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
   return {
     botId: 5,
     name: "sim-矿工",
@@ -70,15 +82,24 @@ test("低版本记录：备份原文 → 迁移 → 标记待回写，读盘本�
   assert.deepEqual(result.needsWriteBack, [5]);
   assert.equal(result.records.length, 1);
   assert.equal(result.records[0]!.recordVersion, CURRENT_RECORD_VERSION);
-  assert.equal(result.records[0]!.workMode, "harvest_wood", "旧两级模式在迁移里折进 workMode");
-  assert.equal(dp.get(recordBackupKey(5, 1)), original, "备份是迁移前原文，逐字一致");
+  assert.equal(
+    result.records[0]!.workMode,
+    "harvest_wood",
+    "旧两级模式在迁移里折进 workMode",
+  );
+  assert.equal(
+    dp.get(recordBackupKey(5, 1)),
+    original,
+    "备份是迁移前原文，逐字一致",
+  );
   assert.equal(dp.get("mp:bot:5"), original, "读盘不回写（回写归 SaveGate）");
 });
 
 test("迁移失败：原文保留、不入 records、计入 failed 并给出原因", () => {
   reset();
   const broken = legacyRecord({ botId: 6 });
-  delete broken.home;
+  // 用「迁移修不好」的损坏：名字类型错。删 home 反而会被 v2→v3 的坐标兜底接住
+  broken.name = 123;
   const original = JSON.stringify(broken);
   dp.set("mp:bot:6", original);
 
@@ -93,13 +114,18 @@ test("迁移失败：原文保留、不入 records、计入 failed 并给出原�
 
 test("过新版本：跳过加载且一字不改（降级场景）", () => {
   reset();
-  const tooNew = JSON.stringify({ ...legacyRecord({ botId: 8 }), [RECORD_VERSION_FIELD]: CURRENT_RECORD_VERSION + 1 });
+  const tooNew = JSON.stringify({
+    ...legacyRecord({ botId: 8 }),
+    [RECORD_VERSION_FIELD]: CURRENT_RECORD_VERSION + 1,
+  });
   dp.set("mp:bot:8", tooNew);
 
   const result = new RecordStore().loadAll();
 
   assert.equal(result.records.length, 0);
-  assert.deepEqual(result.report.tooNew, [{ botId: 8, version: CURRENT_RECORD_VERSION + 1 }]);
+  assert.deepEqual(result.report.tooNew, [
+    { botId: 8, version: CURRENT_RECORD_VERSION + 1 },
+  ]);
   assert.equal(dp.get("mp:bot:8"), tooNew, "过新记录不得被删除或改写");
 });
 
@@ -123,8 +149,15 @@ test("SaveGate.loadAllForBoot 回写一次；再次加载幂等不产生新备�
 
   assert.equal(first.report.migrated.length, 1);
   assert.equal(first.records.length, 1);
-  const stored = JSON.parse(dp.get("mp:bot:5") as string) as Record<string, unknown>;
-  assert.equal(stored[RECORD_VERSION_FIELD], CURRENT_RECORD_VERSION, "回写后盘上已是当前结构");
+  const stored = JSON.parse(dp.get("mp:bot:5") as string) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(
+    stored[RECORD_VERSION_FIELD],
+    CURRENT_RECORD_VERSION,
+    "回写后盘上已是当前结构",
+  );
   const backupsAfterFirst = backupKeys();
   assert.equal(backupsAfterFirst.length, 1);
 
@@ -141,7 +174,11 @@ test("回写失败：本轮不加载该记录，并计入 failed", () => {
   failingWrites.add("mp:bot:5");
   const boot = gate.loadAllForBoot();
 
-  assert.equal(boot.records.length, 0, "回写失败的记录不得带着未落盘结构进运行时");
+  assert.equal(
+    boot.records.length,
+    0,
+    "回写失败的记录不得带着未落盘结构进运行时",
+  );
   assert.equal(boot.report.failed.length, 1);
   assert.match(boot.report.failed[0]!.reason, /回写失败/);
 });
@@ -157,7 +194,11 @@ test("备份上限：写入新备份后只保留来源版本号最大的两代",
   new RecordStore().loadAll();
 
   const kept = backupKeys().sort();
-  assert.deepEqual(kept, [recordBackupKey(5, 2), recordBackupKey(5, 3)].sort(), "最早的 v1 被裁掉");
+  assert.deepEqual(
+    kept,
+    [recordBackupKey(5, 2), recordBackupKey(5, 3)].sort(),
+    "最早的 v1 被裁掉",
+  );
 });
 
 test("删除假人：记录键与其全部备份一并清理", () => {
@@ -188,13 +229,13 @@ test("单条只读路径：loadRecord 返回当前结构，但不回写", () => 
 test("当前结构记录：不产生备份、不进迁移清单", () => {
   reset();
   const store = new RecordStore();
-  const { createRecord } = require("../scripts/domain/Record") as typeof import("../scripts/domain/Record");
+  const { createRecord } =
+    require("../scripts/domain/Record") as typeof import("../scripts/domain/Record");
   const { record } = createRecord({
     botId: 4,
     rawName: "甲",
     ownerKey: null,
-    home: { position: { x: 0, y: 64, z: 0 }, yaw: 0, pitch: 0 },
-    dimensionId: "minecraft:overworld",
+    position: { x: 0, y: 64, z: 0, dimensionId: "minecraft:overworld" },
     regionId: "mockplayer3:default:0:0",
     now: 1,
   });
@@ -206,4 +247,66 @@ test("当前结构记录：不产生备份、不进迁移清单", () => {
   assert.equal(result.report.migrated.length, 0);
   assert.deepEqual(result.needsWriteBack, []);
   assert.deepEqual(backupKeys(), []);
+});
+
+test("档位跨重载保持：写入 ticking-6 后重新读盘仍是 ticking-6", () => {
+  reset();
+  const botId = 11;
+  const { createRecord } =
+    require("../scripts/domain/Record") as typeof import("../scripts/domain/Record");
+  const { record } = createRecord({
+    botId,
+    rawName: "重载档位",
+    ownerKey: null,
+    position: { x: 0, y: 64, z: 0, dimensionId: "minecraft:overworld" },
+    regionId: "mockplayer3:default:0:0",
+    now: 1,
+    chunkLoadMode: "ticking-6",
+  });
+  dp.set(`mp:bot:${botId}`, JSON.stringify(record));
+
+  // 完全换一个 store 实例读盘：模拟脚本重载/世界重启
+  const loaded = new RecordStore().loadAll();
+  assert.equal(loaded.report.failed.length, 0, "档位为合法取值时不应读盘失败");
+  assert.equal(loaded.records.length, 1);
+  assert.deepEqual(
+    loaded.records[0]!.chunkLoad,
+    { mode: "ticking-6" },
+    "档位必须原样读回，不得回退默认",
+  );
+  assert.equal(
+    loaded.needsWriteBack.includes(botId),
+    false,
+    "当前版本记录无需回写",
+  );
+});
+
+test("档位缺字段：v3 把它定为必填，读盘按字段非法跳过并保留原文", () => {
+  reset();
+  const botId = 12;
+  const { createRecord } =
+    require("../scripts/domain/Record") as typeof import("../scripts/domain/Record");
+  const { record } = createRecord({
+    botId,
+    rawName: "缺档位",
+    ownerKey: null,
+    position: { x: 0, y: 64, z: 0, dimensionId: "minecraft:overworld" },
+    regionId: "r",
+    now: 1,
+    chunkLoadMode: "weak",
+  });
+
+  const withoutTier = JSON.parse(JSON.stringify(record)) as Record<
+    string,
+    unknown
+  >;
+  delete withoutTier.chunkLoad;
+  const original = JSON.stringify(withoutTier);
+  dp.set(`mp:bot:${botId}`, original);
+
+  const loaded = new RecordStore().loadAll();
+  assert.equal(loaded.records.length, 0, "缺必填字段不得进注册表");
+  assert.equal(loaded.report.failed.length, 1);
+  assert.match(loaded.report.failed[0]!.reason, /chunkLoad/);
+  assert.equal(dp.get(`mp:bot:${botId}`), original, "失败不得改原文");
 });

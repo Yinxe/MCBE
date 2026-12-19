@@ -3,10 +3,12 @@
 // 订阅方异常隔离，不得瘫痪发布方。
 
 import type { EquipSlotName, WorkMode } from "../domain/Record";
+import type { PositionChangePayload } from "../domain/Location";
 import type { ClaimInfo } from "../engine/Hooks";
 
 /** 下线原因（诊断/通知分级） */
-export type OfflineCause = "command" | "death" | "ownerLeave" | "reconnect" | "abnormal";
+export type OfflineCause =
+  "command" | "death" | "ownerLeave" | "reconnect" | "abnormal";
 
 /** 事件 → 负载形状（唯一真源；新增事件在此登记） */
 export interface BotEventMap {
@@ -15,9 +17,33 @@ export interface BotEventMap {
   botDeath: { botId: number; name: string; autoRespawn: boolean };
   botRespawn: { botId: number; name: string };
   /** 自动重生尝试失败（reject=引擎拒绝调用，tail=复活流程后半段失效） */
-  botRespawnFailed: { botId: number; name: string; stage: "reject" | "tail"; reason: string };
+  botRespawnFailed: {
+    botId: number;
+    name: string;
+    stage: "reject" | "tail";
+    reason: string;
+  };
   botDeleted: { botId: number; name: string };
-  botWorkModeChanged: { botId: number; name: string; from: WorkMode; to: WorkMode };
+  /**
+   * 档位被**玩家主动**改变并已生效（仅成功且非延后时派发）。
+   *
+   * 派发点只在 `setChunkLoad` 成功分支：迁移、默认值、回滚都不经过这里，
+   * 因此订阅者不需要再判来源。
+   */
+  botChunkLoadChanged: { botId: number; name: string; mode: string; actorKey: string };
+  /**
+   * 位置改变（唯一位置事件）。
+   *
+   * 载荷起止点自带维度并携带「是否跨越区块」判定；订阅者 MUST NOT 自行重算。
+   * 派发在记录写回之前，因此订阅者要读**载荷**而不是记录。
+   */
+  botPositionChanged: PositionChangePayload;
+  botWorkModeChanged: {
+    botId: number;
+    name: string;
+    from: WorkMode;
+    to: WorkMode;
+  };
   /** 原子写库存成功回读后发布（供面板刷新） */
   botInventoryChanged: { botId: number; name: string };
   /** 桥原生库存槽位变化（假人限定，只带摘要）；钓鱼战利品收集以本事件优先于快照 diff */
@@ -25,7 +51,11 @@ export interface BotEventMap {
     botId: number;
     name: string;
     slot: number;
-    item?: { typeId: string; amount: number; enchantments: { id: string; level: number }[] };
+    item?: {
+      typeId: string;
+      amount: number;
+      enchantments: { id: string; level: number }[];
+    };
   };
   /** 装备槽写入成功回读后发布（无原生事件的补偿领域事件，F-10） */
   botEquipSlotChanged: { botId: number; name: string; slot: EquipSlotName };
@@ -34,18 +64,11 @@ export interface BotEventMap {
   /** 工具守护换械/收损完成（播报文案已成型） */
   botToolGuardFired: { botId: number; name: string; message: string };
   /** 假人获得状态效果（桥内限定假人实体；劫掠循环的驱动源） */
-  botEffectAdded: { botId: number; name: string; typeId: string; amplifier: number };
-  /** 共享辅助常加载完成（成功失败均发布；创建失败只警告不影响在线） */
-  auxCompleted: {
+  botEffectAdded: {
     botId: number;
     name: string;
-    ownerKey: string | null;
-    dimId: string;
-    location: { x: number; y: number; z: number };
-    /** 圆档半径（区块，模拟4/6/8） */
-    radius: number;
-    success: boolean;
-    reason?: string;
+    typeId: string;
+    amplifier: number;
   };
 }
 
@@ -54,7 +77,10 @@ export type BotEventType = keyof BotEventMap;
 type Handler<K extends BotEventType> = (payload: BotEventMap[K]) => void;
 
 export class BotEventBus {
-  private readonly handlers = new Map<BotEventType, Set<Handler<BotEventType>>>();
+  private readonly handlers = new Map<
+    BotEventType,
+    Set<Handler<BotEventType>>
+  >();
 
   /** 订阅；@returns 退订函数 */
   on<K extends BotEventType>(type: K, handler: Handler<K>): () => void {
@@ -79,7 +105,7 @@ export class BotEventBus {
         handler(payload);
       } catch (e: any) {
         console.error(
-          `[mockplayer3] 事件订阅者异常 ${type} bot=${(payload as { botId: number }).botId}: ${e?.message ?? e}`
+          `[mockplayer3] 事件订阅者异常 ${type} bot=${(payload as { botId: number }).botId}: ${e?.message ?? e}`,
         );
       }
     }

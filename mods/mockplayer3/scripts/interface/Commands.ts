@@ -10,6 +10,7 @@ import { INSPECT_COMMANDS } from "./Commands.Inspect";
 import { UI_COMMANDS } from "./Commands.Ui";
 import { ADMIN_COMMANDS } from "./Commands.Admin";
 import { SCRIPT_COMMANDS } from "./Commands.Script";
+import { CHUNK_LOAD_COMMANDS } from "./Commands.ChunkLoad";
 const GROUPS: CommandSpec[] = [
   ...LIFECYCLE_COMMANDS,
   ...NAVIGATION_COMMANDS,
@@ -18,6 +19,7 @@ const GROUPS: CommandSpec[] = [
   ...UI_COMMANDS,
   ...ADMIN_COMMANDS,
   ...SCRIPT_COMMANDS,
+  ...CHUNK_LOAD_COMMANDS,
 ];
 
 const HELP: CommandSpec = {

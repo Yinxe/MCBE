@@ -73,14 +73,23 @@ export class Mover {
 
   /** 导航（≤16 格）：发起前 stopMoving 清残留 → lookAt → navigateToLocation；
    *  目标水平距离超限直接返回 too_far、不发起（选点侧应先算距离，不留够不着的目标） */
-  async navigate(botId: number, target: Vec3, opts: NavigateOptions = {}): Promise<NavOutcome> {
+  async navigate(
+    botId: number,
+    target: Vec3,
+    opts: NavigateOptions = {},
+  ): Promise<NavOutcome> {
     try {
       const start = botOf(botId);
       if (!start || !botValid(start)) return "unavailable";
       if (!canNavigate(start.location, target)) return "too_far";
       const issued = this.issue(start, { ...target }, opts.speed ?? 1, true);
       if ("failed" in issued) return "error";
-      return await this.watch(botId, issued.target, opts.timeoutTicks ?? NAV_TOTAL_TIMEOUT_TICKS, opts);
+      return await this.watch(
+        botId,
+        issued.target,
+        opts.timeoutTicks ?? NAV_TOTAL_TIMEOUT_TICKS,
+        opts,
+      );
     } catch {
       return "error";
     }
@@ -96,7 +105,11 @@ export class Mover {
    * @param opts - 净速与预算
    * @returns 走位结论（永不 reject）
    */
-  async walkTo(botId: number, target: Vec3, opts: WalkOptions = {}): Promise<WalkOutcome> {
+  async walkTo(
+    botId: number,
+    target: Vec3,
+    opts: WalkOptions = {},
+  ): Promise<WalkOutcome> {
     const mine = new CancelToken();
     const prev = this.walkTokens.get(botId);
     if (prev) prev.cancel();
@@ -116,10 +129,21 @@ export class Mover {
         if (mine.cancelled) return "cancelled";
         const now = this.locationOf(botId);
         if (!now) return "entity_invalid";
-        const moved = last === null || now.x !== last.x || now.y !== last.y || now.z !== last.z;
+        const moved =
+          last === null ||
+          now.x !== last.x ||
+          now.y !== last.y ||
+          now.z !== last.z;
         last = now;
-        if (!moved) return horizontalDistance(now, target) <= NAV_ARRIVE_XZ ? "arrived" : "stuck";
-        if (clock.now() - begin >= (opts.timeoutTicks ?? NAV_TOTAL_TIMEOUT_TICKS)) return "timeout";
+        if (!moved)
+          return horizontalDistance(now, target) <= NAV_ARRIVE_XZ
+            ? "arrived"
+            : "stuck";
+        if (
+          clock.now() - begin >=
+          (opts.timeoutTicks ?? NAV_TOTAL_TIMEOUT_TICKS)
+        )
+          return "timeout";
       }
     } catch {
       return "error";
@@ -136,15 +160,24 @@ export class Mover {
    * @param opts - 同 navigate
    * @returns 走位结论（永不 reject）；段数用尽仍未到按 too_far 收场
    */
-  async navigateFar(botId: number, target: Vec3, opts: NavigateOptions = {}): Promise<NavOutcome> {
+  async navigateFar(
+    botId: number,
+    target: Vec3,
+    opts: NavigateOptions = {},
+  ): Promise<NavOutcome> {
     try {
       for (let leg = 0; leg < FAR_LEG_LIMIT; leg++) {
         const at = this.locationOf(botId);
         if (!at) return "unavailable";
         const remain = horizontalDistance(at, target);
-        if (remain <= FAR_LEG_DISTANCE) return await this.navigate(botId, target, opts);
+        if (remain <= FAR_LEG_DISTANCE)
+          return await this.navigate(botId, target, opts);
         const k = FAR_LEG_DISTANCE / remain;
-        const mid = { x: at.x + (target.x - at.x) * k, y: at.y, z: at.z + (target.z - at.z) * k };
+        const mid = {
+          x: at.x + (target.x - at.x) * k,
+          y: at.y,
+          z: at.z + (target.z - at.z) * k,
+        };
         const leg1 = await this.navigate(botId, mid, opts);
         if (leg1 !== "arrived") return leg1;
       }
@@ -209,7 +242,7 @@ export class Mover {
   }
 
   /**
-   * 当下位置 + 维度（跟随类跨维判据要即时真值——record.dimensionId
+   * 当下位置 + 维度（跟随类跨维判据要即时真值——record.position.dimensionId
    * 是事件写穿镜像，可能滞后一拍；离线/瞬态失效 null）。
    */
   snapshotOf(botId: number): { location: Vec3; dimensionId: string } | null {
@@ -217,7 +250,10 @@ export class Mover {
     if (!bot || !botValid(bot)) return null;
     try {
       const l = bot.location;
-      return { location: { x: l.x, y: l.y, z: l.z }, dimensionId: bot.dimension.id };
+      return {
+        location: { x: l.x, y: l.y, z: l.z },
+        dimensionId: bot.dimension.id,
+      };
     } catch {
       return null;
     }
@@ -232,7 +268,11 @@ export class Mover {
     if (!bot || !botValid(bot)) return false;
     try {
       const l = bot.location;
-      const info = readBlockIn(bot.dimension, { x: Math.floor(l.x), y: Math.floor(l.y), z: Math.floor(l.z) });
+      const info = readBlockIn(bot.dimension, {
+        x: Math.floor(l.x),
+        y: Math.floor(l.y),
+        z: Math.floor(l.z),
+      });
       return info !== undefined && WATER_BLOCK_IDS.includes(info.id);
     } catch {
       return false;
@@ -242,7 +282,12 @@ export class Mover {
   // ─── 私有 ──
 
   /** 导航发起（first=true 清上一条导航残留）：只有抛穿才算没发起，isFullPath 不参与裁决 */
-  private issue(bot: SimulatedPlayer, target: Vec3, speed: number, first: boolean): IssueResult {
+  private issue(
+    bot: SimulatedPlayer,
+    target: Vec3,
+    speed: number,
+    first: boolean,
+  ): IssueResult {
     if (first) {
       try {
         bot.stopMoving();
@@ -267,7 +312,12 @@ export class Mover {
    * 段监测循环：10t 节拍。到达=静止 + 水平达标 + |dy|≤4
    * （nearby 走放宽半径）；停滞未达标即卡死上报。
    */
-  private async watch(botId: number, target: Vec3, timeoutTicks: number, opts: NavigateOptions): Promise<NavOutcome> {
+  private async watch(
+    botId: number,
+    target: Vec3,
+    timeoutTicks: number,
+    opts: NavigateOptions,
+  ): Promise<NavOutcome> {
     const begin = clock.now();
     let last: Vec3 | null = null;
     let stillCount = 0;
@@ -286,7 +336,11 @@ export class Mover {
       } catch {
         return "entity_invalid";
       }
-      const moved = last === null || now.x !== last.x || now.y !== last.y || now.z !== last.z;
+      const moved =
+        last === null ||
+        now.x !== last.x ||
+        now.y !== last.y ||
+        now.z !== last.z;
       if (moved) {
         stillCount = 0;
         try {
@@ -318,7 +372,10 @@ export class Mover {
         // 停滞救援（合并自 mock-player 3.1.7）：未到位才救援（前方 1 格台阶补跳、
         // 其他落差重发导航），试满次数仍不动才判卡死。到达判定在本分支之前，
         // 所以不会出现"已经到位了还乱补跳"的情况。
-        if (rescueCount < NAV_RESCUE_LIMIT && (await this.rescueStuck(botId, target, opts))) {
+        if (
+          rescueCount < NAV_RESCUE_LIMIT &&
+          (await this.rescueStuck(botId, target, opts))
+        ) {
           rescueCount++;
           stillCount = 0;
           continue;
@@ -360,7 +417,11 @@ export class Mover {
    * 其他落差（更高 / 更低 / 探测失败）直接重发导航，让引擎重新规划路线。
    * @returns true = 已执行救援动作（调用方重置静止计数）
    */
-  private async rescueStuck(botId: number, target: Vec3, opts: NavigateOptions): Promise<boolean> {
+  private async rescueStuck(
+    botId: number,
+    target: Vec3,
+    opts: NavigateOptions,
+  ): Promise<boolean> {
     const bot = botOf(botId);
     if (!bot || !botValid(bot)) return false;
     try {
@@ -379,7 +440,12 @@ export class Mover {
       return false;
     }
   }
-  private reportStuck(botId: number, now: Vec3, stillCount: number, opts: NavigateOptions): void {
+  private reportStuck(
+    botId: number,
+    now: Vec3,
+    stillCount: number,
+    opts: NavigateOptions,
+  ): void {
     try {
       opts.onStuck?.(botId, now, stillCount);
     } catch {

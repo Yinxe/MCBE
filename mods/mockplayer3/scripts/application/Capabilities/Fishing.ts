@@ -9,7 +9,10 @@ import { ownerBotId } from "../../domain/Session";
 import type { Vec3 } from "../../domain/Coords";
 import { horizontalDistance } from "../../domain/Coords";
 import type { NavOutcome } from "../../domain/NavRules";
-import { ACTION_HOLD_TTL_TICKS, GAZE_HOLD_TTL_TICKS } from "../../domain/Leases";
+import {
+  ACTION_HOLD_TTL_TICKS,
+  GAZE_HOLD_TTL_TICKS,
+} from "../../domain/Leases";
 import { CancelToken } from "../../domain/Cancellation";
 import { computeTargetYaw } from "../../domain/Angle";
 import { diffLootCounts, lootFingerprint } from "../../domain/Fingerprint";
@@ -73,7 +76,17 @@ import type { Runtime } from "../Runtime";
 import type { BotEventBus } from "../Events";
 import { ctxOf } from "./Common";
 
-type FishPhase = "INIT" | "PICK" | "SCAN" | "NAV" | "ALIGN" | "CAST" | "SETTLE" | "WATCH" | "REEL" | "LOOT";
+type FishPhase =
+  | "INIT"
+  | "PICK"
+  | "SCAN"
+  | "NAV"
+  | "ALIGN"
+  | "CAST"
+  | "SETTLE"
+  | "WATCH"
+  | "REEL"
+  | "LOOT";
 
 /** 异步原子在途结果槽（F-18：token 取消 + 纯结果回写） */
 interface AtomSlot<R> {
@@ -137,7 +150,11 @@ function isFishingLoot(typeId: string): boolean {
 /** 判断某格是否为水面：与扫描、复核共用同一读块逻辑，用于重算瞄准点 */
 function waterProbeAt(dimId: string): (p: Vec3) => boolean {
   return (p) => {
-    const info = readBlock(dimId, { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+    const info = readBlock(dimId, {
+      x: Math.floor(p.x),
+      y: Math.floor(p.y),
+      z: Math.floor(p.z),
+    });
     return info !== undefined && WATER_ID_SET.has(info.id);
   };
 }
@@ -154,10 +171,12 @@ export class FishingCap implements Capability {
     private readonly ops: EntityOps,
     events: BotEventBus,
     /** 保存网关（合并自 mock-player 3.1.7：固定钓点写入后立即落库） */
-    private readonly saveGate: SaveGate
+    private readonly saveGate: SaveGate,
   ) {
     // 渔获事件收集：只统计 lootWindow 开启期间的槽位变化，窗口外（抛竿/换竿/卸载）一律忽略
-    events.on("botSlotChanged", (ev) => this.collectLoot(ev.botId, ev.slot, ev.item));
+    events.on("botSlotChanged", (ev) =>
+      this.collectLoot(ev.botId, ev.slot, ev.item),
+    );
   }
 
   requires(): LeaseRequest[] {
@@ -187,7 +206,14 @@ export class FishingCap implements Capability {
     if (now >= ctx.suckAt) {
       ctx.suckAt = now + FISH_SUCK_PULSE_TICKS;
       const at = mover.snapshotOf(session.botId);
-      if (at) suction.suck(at.dimensionId, at.location, isFishingLoot, session.botId, { experienceOrbs: true });
+      if (at)
+        suction.suck(
+          at.dimensionId,
+          at.location,
+          isFishingLoot,
+          session.botId,
+          { experienceOrbs: true },
+        );
     }
     switch (cap.phase.name as FishPhase) {
       case "PICK":
@@ -266,14 +292,17 @@ export class FishingCap implements Capability {
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
-    // 维度取实体当前实际值：record.dimensionId 是下线/死亡/设家点时的快照，
+    // 维度取实体当前实际值：record.position.dimensionId 是下线/死亡/设家点时的快照，
     // 用它找钓区、扫描、复核可能走错维度
     const dimId = self.dimensionId;
     // 固定钓点（合并自 mock-player 3.1.7）：玩家指定后自动钓鱼只用它、不再换点；
     // 维度不符或站位已失效才退回自动选点（失效的锚顺手清掉）
     const fixedSpot = record.fixedFishingSpot ?? null;
     if (fixedSpot && fixedSpot.dimensionId === dimId) {
-      if (spotScanner.checkStand(dimId, fixedSpot.stand, selfId).verdict !== "invalid") {
+      if (
+        spotScanner.checkStand(dimId, fixedSpot.stand, selfId).verdict !==
+        "invalid"
+      ) {
         ctx.spot = {
           key: fixedSpot.key,
           stand: fixedSpot.stand,
@@ -283,13 +312,27 @@ export class FishingCap implements Capability {
         };
         ctx.staleRounds = 0;
         ctx.lostStreak = 0;
-        this.dbg(session, `使用固定钓点 (${fixedSpot.stand.x}, ${fixedSpot.stand.y}, ${fixedSpot.stand.z})`);
-        setPhase(session, 0, isAtStandSpot(self.location, fixedSpot.stand) ? "ALIGN" : "NAV", now);
+        this.dbg(
+          session,
+          `使用固定钓点 (${fixedSpot.stand.x}, ${fixedSpot.stand.y}, ${fixedSpot.stand.z})`,
+        );
+        setPhase(
+          session,
+          0,
+          isAtStandSpot(self.location, fixedSpot.stand) ? "ALIGN" : "NAV",
+          now,
+        );
         return;
       }
       record.fixedFishingSpot = null;
       this.saveGate.saveRecord(record);
-      this.say(session, ctx, now, "固定钓点已失效（站位不成立），已退回自动选点", true);
+      this.say(
+        session,
+        ctx,
+        now,
+        "固定钓点已失效（站位不成立），已退回自动选点",
+        true,
+      );
     }
     const owner = session.sessionId;
     const zones = this.runtime.fishingZones;
@@ -305,15 +348,21 @@ export class FishingCap implements Capability {
     if (ctx.zoneId !== zone.id) {
       this.dbg(
         session,
-        `复用钓鱼区 #${zone.id}（盒 ${zone.rect.min.x},${zone.rect.min.z}~${zone.rect.max.x},${zone.rect.max.z}）`
+        `复用钓鱼区 #${zone.id}（盒 ${zone.rect.min.x},${zone.rect.min.z}~${zone.rect.max.x},${zone.rect.max.z}）`,
       );
       ctx.zoneId = zone.id;
     }
     const pool = zone.pool;
     // 失效占用兜底清理：占用记录的是会话键（`s<botId>#<序号>`），
     // 判据是"该会话此刻是否真的持有本区点位"，比"会话是否在场"更准确
-    const freedClaims = pool.sweepClaims((holder) => this.holdsSpotIn(holder, zone.id));
-    if (freedClaims > 0) this.dbg(session, `钓鱼区 #${zone.id} 收回失效占用 ${freedClaims} 个点位`);
+    const freedClaims = pool.sweepClaims((holder) =>
+      this.holdsSpotIn(holder, zone.id),
+    );
+    if (freedClaims > 0)
+      this.dbg(
+        session,
+        `钓鱼区 #${zone.id} 收回失效占用 ${freedClaims} 个点位`,
+      );
     // 失效扫描标记兜底清理：持有标记的会话已下线或死亡时清除该标记，
     // 否则它发起的补充扫描永远不会完成，全区无法重扫
     pool.sweepScanToken((holder) => this.sessionAlive(holder));
@@ -337,7 +386,8 @@ export class FishingCap implements Capability {
       if (check.verdict === "invalid") {
         invalid++;
         dead.push(p.key);
-        if (invalidSample === undefined) invalidSample = standAuditLabel(check.audit);
+        if (invalidSample === undefined)
+          invalidSample = standAuditLabel(check.audit);
       } else if (check.verdict === "occupied") occupied++;
       else if (check.verdict === "unreadable") unreadable++;
       return check.verdict === "ok";
@@ -364,7 +414,7 @@ export class FishingCap implements Capability {
           ctx,
           now,
           `已固定钓点 (${spot.stand.x}, ${spot.stand.y}, ${spot.stand.z})，之后不再自动换点`,
-          true
+          true,
         );
       }
       ctx.staleRounds = 0;
@@ -372,17 +422,34 @@ export class FishingCap implements Capability {
       ctx.spot = spot;
       this.dbg(
         session,
-        `选点 (${spot.stand.x}, ${spot.stand.y}, ${spot.stand.z}) 星级=${spot.aim.level} 成功率=${spot.rate}%`
+        `选点 (${spot.stand.x}, ${spot.stand.y}, ${spot.stand.z}) 星级=${spot.aim.level} 成功率=${spot.rate}%`,
       );
       // 认领到的点就在脚下：省掉 ≥20t 的导航等待与 stopMoving 残留，直接进 ALIGN 核验站位后抛竿
       if (isAtStandSpot(self.location, spot.stand)) {
         this.dbg(session, "已在钓鱼点上，免寻路直接对齐抛竿");
-        this.say(session, ctx, now, `已在钓鱼点，直接抛竿（${spot.aim.level} 星·成功率 ${spot.rate}%）`, true);
+        this.say(
+          session,
+          ctx,
+          now,
+          `已在钓鱼点，直接抛竿（${spot.aim.level} 星·成功率 ${spot.rate}%）`,
+          true,
+        );
         setPhase(session, 0, "ALIGN", now);
         return;
       }
-      this.say(session, ctx, now, `找到钓鱼点，前往（${spot.aim.level} 星·成功率 ${spot.rate}%）`, true);
-      fireAtom(ctx.nav, (token) => mover.navigate(session.botId, standCenter(spot.stand), { speed: 1, token }));
+      this.say(
+        session,
+        ctx,
+        now,
+        `找到钓鱼点，前往（${spot.aim.level} 星·成功率 ${spot.rate}%）`,
+        true,
+      );
+      fireAtom(ctx.nav, (token) =>
+        mover.navigate(session.botId, standCenter(spot.stand), {
+          speed: 1,
+          token,
+        }),
+      );
       setPhase(session, 20, "NAV", now);
       return;
     }
@@ -392,7 +459,7 @@ export class FishingCap implements Capability {
       session,
       `钓鱼区 #${zone.id} 选点未中：空闲${st.free}/占用${st.claimed} ` +
         `超距${tooFar} 结构不成立${invalid} 被占用${occupied} 读不到${unreadable}（复核预算 ${FISH_CLAIM_PROBES}）` +
-        (invalidSample ? `｜不成立样例：${invalidSample}` : "")
+        (invalidSample ? `｜不成立样例：${invalidSample}` : ""),
     );
     // 区里有点却一无所获（点都太远/环境变化）时累计陈旧轮数；区本身为空属正常，不计
     ctx.staleRounds = st.free > 0 ? ctx.staleRounds + 1 : 0;
@@ -421,8 +488,14 @@ export class FishingCap implements Capability {
       zones.markScanned(dimId, now);
       if (forceRescan) {
         // 移除半径外的陈旧点：池容量满时 needsRefill 永远为假，不清点就再也加不进新点
-        const dropped = pool.pruneFree((p) => !withinStandReach(self.location, p.stand));
-        if (dropped > 0) this.dbg(session, `陈旧点位清退 ${dropped} 个（> ${FISH_PICK_MAX_DIST} 格）`);
+        const dropped = pool.pruneFree(
+          (p) => !withinStandReach(self.location, p.stand),
+        );
+        if (dropped > 0)
+          this.dbg(
+            session,
+            `陈旧点位清退 ${dropped} 个（> ${FISH_PICK_MAX_DIST} 格）`,
+          );
       }
       this.startScan(session, ctx, now, dimId, self.location);
       return;
@@ -432,13 +505,19 @@ export class FishingCap implements Capability {
       ctx,
       now,
       `附近没有可用的钓鱼点（${st.free > 0 ? `区里还有 ${st.free} 个点但${cause}` : "点位已耗尽"}），稍后再找`,
-      true
+      true,
     );
     setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
   }
 
   /** 附近无钓区时就地建区（16 格内的邻区由注册表合并为一个），并接管首轮扫描；同维度扫描有全局节流 */
-  private openZone(session: Session, ctx: FishCtx, now: number, dimId: string, at: Vec3): void {
+  private openZone(
+    session: Session,
+    ctx: FishCtx,
+    now: number,
+    dimId: string,
+    at: Vec3,
+  ): void {
     const zones = this.runtime.fishingZones;
     if (!zones.scanDue(dimId, now)) {
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
@@ -459,7 +538,13 @@ export class FishingCap implements Capability {
   }
 
   /** 启动扫描器：水平 ±FISH_SCAN_RADIUS / 高度 ±FISH_SCAN_Y_RADIUS */
-  private startScan(session: Session, ctx: FishCtx, now: number, dimId: string, at: Vec3): void {
+  private startScan(
+    session: Session,
+    ctx: FishCtx,
+    now: number,
+    dimId: string,
+    at: Vec3,
+  ): void {
     ctx.water = [];
     ctx.scanner = new RegionScanner(dimId, scanRect(at), WATER_BLOCK_IDS);
     setPhase(session, 1, "SCAN", now);
@@ -500,10 +585,14 @@ export class FishingCap implements Capability {
       ctx.water,
       self.location,
       FISH_COMPOSE_MAX_STANDS,
-      FISH_PICK_MAX_DIST
+      FISH_PICK_MAX_DIST,
     );
     // 失败原因分类：无水/有水面但无点位/采集失败分别提示（走找点侧节流档）；成功时静默，交 PICK 认领
-    const scanFailure = classifyFishingScan(ctx.water.length, candidates.length, ctx.scanner.ok);
+    const scanFailure = classifyFishingScan(
+      ctx.water.length,
+      candidates.length,
+      ctx.scanner.ok,
+    );
     if (scanFailure) {
       this.say(
         session,
@@ -514,20 +603,25 @@ export class FishingCap implements Capability {
           : scanFailure === "no-spot"
             ? `扫描范围内有水面，但 ${FISH_PICK_MAX_DIST} 格内没有可站立的岸边点位（把假人挪到岸边水侧再试）`
             : "水面采集失败（区块未加载？），稍后重试",
-        true
+        true,
       );
-      if (scanFailure === "error") ctx.scanCooldownAt = now + FISH_RECHECK_TICKS; // 失败时不压满冷却
+      if (scanFailure === "error")
+        ctx.scanCooldownAt = now + FISH_RECHECK_TICKS; // 失败时不压满冷却
     }
     zone.grow(ctx.scanner.rect); // 覆盖范围包含实际扫过的区域（合并/就近判据按实际值计算）
     const added = zone.pool.refill(
       // 新扫出的点入池时成功率为满值；排序=星级→成功率→距区中心，同星级时历史更可信的点排在前面
-      candidates.map((c): FishSpot => ({ ...c, key: fishingSpotKey(dimId, c.stand), rate: FISH_RATE_DEFAULT })),
-      session.sessionId
+      candidates.map((c): FishSpot => ({
+        ...c,
+        key: fishingSpotKey(dimId, c.stand),
+        rate: FISH_RATE_DEFAULT,
+      })),
+      session.sessionId,
     );
     const st = zone.pool.stats();
     this.dbg(
       session,
-      `钓鱼区 #${zone.id} 扫描：水面 ${ctx.water.length} → 候选 ${candidates.length} → 入池 ${added}（池 ${st.free}/${st.claimed}）`
+      `钓鱼区 #${zone.id} 扫描：水面 ${ctx.water.length} → 候选 ${candidates.length} → 入池 ${added}（池 ${st.free}/${st.claimed}）`,
     );
     ctx.scanner = null;
     ctx.water = [];
@@ -567,7 +661,10 @@ export class FishingCap implements Capability {
     }
     // 假人跨维传送后旧点既够不着也无法核验：直接弃点，PICK 按当前维度另找或另建区
     if (zone.dimId !== self.dimensionId) {
-      this.dbg(session, `假人已换维（${self.dimensionId}），弃旧维钓鱼区 #${zone.id} 点位`);
+      this.dbg(
+        session,
+        `假人已换维（${self.dimensionId}），弃旧维钓鱼区 #${zone.id} 点位`,
+      );
       this.dropSpot(session, ctx);
       ctx.zoneId = 0;
       setPhase(session, 0, "PICK", now);
@@ -588,7 +685,13 @@ export class FishingCap implements Capability {
       return;
     }
     if (check.verdict === "invalid") {
-      this.say(session, ctx, now, `钓鱼点已不成立（${standAuditLabel(check.audit)}），从钓鱼区除名并换点`, true);
+      this.say(
+        session,
+        ctx,
+        now,
+        `钓鱼点已不成立（${standAuditLabel(check.audit)}），从钓鱼区除名并换点`,
+        true,
+      );
       gaze.stopHold(session.botId);
       zone.pool.release(session.sessionId, "spent"); // 点位已不存在，从池中彻底移除
       ctx.spot = null;
@@ -599,7 +702,13 @@ export class FishingCap implements Capability {
     if (check.verdict === "unreadable") {
       // 区块读不到属世界瞬态，不是点位的问题：不计失败/不降成功率/不移除点位，只解除占用并排到队尾
       // （一直守在这个点会让 ALIGN 卡住）
-      this.say(session, ctx, now, "站位方块读不到（区块未加载），先钓别的点", true);
+      this.say(
+        session,
+        ctx,
+        now,
+        "站位方块读不到（区块未加载），先钓别的点",
+        true,
+      );
       gaze.stopHold(session.botId);
       zone.pool.release(session.sessionId, "ok");
       ctx.spot = null;
@@ -611,14 +720,19 @@ export class FishingCap implements Capability {
     if (horizontalDistance(self.location, center) > FISH_ALIGN_DIST) {
       if (ctx.align.result === null) {
         if (!ctx.align.inFlight) {
-          fireAtom(ctx.align, (token) => mover.navigate(session.botId, center, { speed: 1, token }));
+          fireAtom(ctx.align, (token) =>
+            mover.navigate(session.botId, center, { speed: 1, token }),
+          );
         }
         setPhase(session, 20, "ALIGN", now);
         return;
       }
       const r = ctx.align.result;
       ctx.align = { inFlight: false, token: null, result: null };
-      if (r !== "arrived" && horizontalDistance(self.location, center) > FISH_ALIGN_FAIL_DIST) {
+      if (
+        r !== "arrived" &&
+        horizontalDistance(self.location, center) > FISH_ALIGN_FAIL_DIST
+      ) {
         this.dropSpot(session, ctx); // 微调失败且仍然很远——弃点重选
         setPhase(session, 0, "PICK", now);
         return;
@@ -635,7 +749,11 @@ export class FishingCap implements Capability {
     const water = blockCenter(dimId, spot.aim.target);
     if (water) {
       const pitch = this.ops.readPose(session.botId)?.pitch ?? 0;
-      gaze.setBodyPose(session.botId, computeTargetYaw(self.location, water), pitch);
+      gaze.setBodyPose(
+        session.botId,
+        computeTargetYaw(self.location, water),
+        pitch,
+      );
       gaze.startHold(session.botId, water);
     }
     setPhase(session, 2, "CAST", now); // 注视生效一拍后再抛（朝向决定落点）
@@ -670,7 +788,12 @@ export class FishingCap implements Capability {
     setPhase(session, 20, "CAST", now);
   }
 
-  private dispatchCast(session: Session, ctx: FishCtx, r: CastResult, now: number): void {
+  private dispatchCast(
+    session: Session,
+    ctx: FishCtx,
+    r: CastResult,
+    now: number,
+  ): void {
     this.dbg(session, `抛竿结果=${r}`);
     switch (r) {
       case "cast":
@@ -680,7 +803,13 @@ export class FishingCap implements Capability {
         setPhase(session, 2, "CAST", now);
         break;
       case "no-rod":
-        this.say(session, ctx, now, `${fishFailureLabel("no-rod")}，请放入背包`, true);
+        this.say(
+          session,
+          ctx,
+          now,
+          `${fishFailureLabel("no-rod")}，请放入背包`,
+          true,
+        );
         this.dropSpot(session, ctx);
         setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
         break;
@@ -691,7 +820,10 @@ export class FishingCap implements Capability {
       case "verify-failed":
         // 服务器掉 tick 时钩的出现可晚于 2t×3 回读窗：先复核再登记：看到钩就按抛竿成功走稳定期
         if (angler.hasHook(session.botId)) {
-          this.dbg(session, "抛竿复核晚见钩（tick 波动）：转稳定期，不计点位失败");
+          this.dbg(
+            session,
+            "抛竿复核晚见钩（tick 波动）：转稳定期，不计点位失败",
+          );
           setPhase(session, STABILIZE_TICKS, "SETTLE", now);
           return;
         }
@@ -749,14 +881,25 @@ export class FishingCap implements Capability {
       return;
     }
     if (now >= ctx.watchDeadline) {
-      this.say(session, ctx, now, `等待 ${BITE_TIMEOUT_TICKS / 20} 秒无鱼上钩，收竿结束`, false);
+      this.say(
+        session,
+        ctx,
+        now,
+        `等待 ${BITE_TIMEOUT_TICKS / 20} 秒无鱼上钩，收竿结束`,
+        false,
+      );
       this.startReel(session, ctx, "timeout", now);
       return;
     }
     setPhase(session, BITE_CHECK_TICKS, "WATCH", now);
   }
 
-  private startReel(session: Session, ctx: FishCtx, kind: ReelKind, now: number): void {
+  private startReel(
+    session: Session,
+    ctx: FishCtx,
+    kind: ReelKind,
+    now: number,
+  ): void {
     // 收竿前先取一次背包快照作为差集基准（收竿后立即读取会漏掉渔获）
     ctx.lootBefore = this.ops.lootSnapshot(session.botId);
     fireAtom(ctx.reel, (token) => angler.toggle(session.botId, token));
@@ -803,7 +946,13 @@ export class FishingCap implements Capability {
         break;
       case "no-rod":
       case "offline":
-        this.say(session, ctx, now, fishFailureLabel(r === "no-rod" ? "no-rod" : "offline"), false);
+        this.say(
+          session,
+          ctx,
+          now,
+          fishFailureLabel(r === "no-rod" ? "no-rod" : "offline"),
+          false,
+        );
         ctx.lootWindow = false;
         this.dropSpot(session, ctx);
         setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
@@ -827,27 +976,40 @@ export class FishingCap implements Capability {
     const loot =
       Object.keys(ctx.pendingLoot).length > 0
         ? ctx.pendingLoot
-        : diffLootCounts(ctx.lootBefore ?? {}, this.ops.lootSnapshot(session.botId)); // 漏计时改用快照差集
+        : diffLootCounts(
+            ctx.lootBefore ?? {},
+            this.ops.lootSnapshot(session.botId),
+          ); // 漏计时改用快照差集
     ctx.pendingLoot = {};
     ctx.lootBefore = null;
     const bp = this.ops.backpackUsage(session.botId);
     let bpLabel = `背包 ${bp.used}/${bp.total}`;
-    if (bp.total > 0 && bp.used >= bp.total) bpLabel += "；⚠️ 背包已满，建议清理";
-    else if (bp.total > 0 && bp.used >= bp.total - FISH_BACKPACK_NEAR_FULL_GAP) bpLabel += "；⚠️ 背包快满";
+    if (bp.total > 0 && bp.used >= bp.total)
+      bpLabel += "；⚠️ 背包已满，建议清理";
+    else if (bp.total > 0 && bp.used >= bp.total - FISH_BACKPACK_NEAR_FULL_GAP)
+      bpLabel += "；⚠️ 背包快满";
     this.say(session, ctx, now, `钓到 ${lootReport(loot)}；${bpLabel}`, false);
     const pool = this.zone(ctx)?.pool;
     pool?.resetFail(session.sessionId); // 钓到鱼即清零该点此前的连续失败记录
     if (ctx.spot) {
       // 钓到鱼说明站位确实可用：成功率回升一档，下次放回池时按新数值排序
       ctx.spot.rate = recoverRate(ctx.spot.rate);
-      this.dbg(session, `钓获加成：钓鱼点成功率 ${ctx.spot.rate}%（${ctx.spot.aim.level} 星）`);
+      this.dbg(
+        session,
+        `钓获加成：钓鱼点成功率 ${ctx.spot.rate}%（${ctx.spot.aim.level} 星）`,
+      );
     }
     setPhase(session, 5, "ALIGN", now); // 同点继续钓：重新对齐水域再抛
   }
 
   // ─── 失败处理：每次失败都换点，同点连败满 FISH_SPOT_STRIKES 时实地复核后定论 ──
 
-  private spotFail(session: Session, ctx: FishCtx, reason: FishFailReason, now: number): void {
+  private spotFail(
+    session: Session,
+    ctx: FishCtx,
+    reason: FishFailReason,
+    now: number,
+  ): void {
     ctx.lootWindow = false;
     ctx.pendingLoot = {};
     // 换点时不拖住旧注视（与 dropSpot 同一规则）：新点 ALIGN 末尾会重新 startHold，无副作用
@@ -863,7 +1025,12 @@ export class FishingCap implements Capability {
    * 不作为剔除依据；是否移除只看结构判据。
    * @param cause - 失败原因文案（播报用）
    */
-  private adjudicate(session: Session, ctx: FishCtx, now: number, cause: string): void {
+  private adjudicate(
+    session: Session,
+    ctx: FishCtx,
+    now: number,
+    cause: string,
+  ): void {
     const zone = this.zone(ctx);
     const spot = ctx.spot;
     if (!zone || !spot) {
@@ -877,12 +1044,21 @@ export class FishingCap implements Capability {
     ctx.hookKey = null;
     if (strike.state === "none") {
       // 本会话此刻没有占用点位（重复处理或瞬态）：不该惩罚任何点位，直接换点
-      this.dbg(session, `钓鱼区 #${zone.id} ${cause}：本会话无占用点位，仅换点`);
+      this.dbg(
+        session,
+        `钓鱼区 #${zone.id} ${cause}：本会话无占用点位，仅换点`,
+      );
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
     if (strike.state === "retry") {
-      this.say(session, ctx, now, `${cause}，换点重试（该点连败 ${strike.fails}/${FISH_SPOT_STRIKES}）`, true);
+      this.say(
+        session,
+        ctx,
+        now,
+        `${cause}，换点重试（该点连败 ${strike.fails}/${FISH_SPOT_STRIKES}）`,
+        true,
+      );
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
@@ -890,11 +1066,18 @@ export class FishingCap implements Capability {
     if (!session.entityId) {
       // entityId 瞬态缺失：复核会把假人自己判成占位，按世界瞬态同口径原样回池，下轮再裁
       pool.settle(spot, "keep");
-      this.dbg(session, `钓鱼区 #${zone.id} ${cause}：实体 id 瞬态缺失，点位保留回池`);
+      this.dbg(
+        session,
+        `钓鱼区 #${zone.id} ${cause}：实体 id 瞬态缺失，点位保留回池`,
+      );
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
-    const check = spotScanner.checkStand(zone.dimId, spot.stand, session.entityId);
+    const check = spotScanner.checkStand(
+      zone.dimId,
+      spot.stand,
+      session.entityId,
+    );
     if (check.verdict === "invalid") {
       pool.settle(spot, "drop");
       this.say(
@@ -902,14 +1085,20 @@ export class FishingCap implements Capability {
         ctx,
         now,
         `钓鱼点结构已不成立（${standAuditLabel(check.audit)}），从钓鱼区 #${zone.id} 除名`,
-        false
+        false,
       );
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
     if (check.verdict === "unreadable") {
       pool.settle(spot, "keep");
-      this.say(session, ctx, now, "站位方块读不到（区块未加载），点位保留，先钓别的点", false);
+      this.say(
+        session,
+        ctx,
+        now,
+        "站位方块读不到（区块未加载），点位保留，先钓别的点",
+        false,
+      );
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
@@ -922,16 +1111,26 @@ export class FishingCap implements Capability {
         ctx,
         now,
         `钓鱼点周围已无水（${standAuditLabel(check.audit)}），从钓鱼区 #${zone.id} 除名`,
-        false
+        false,
       );
       setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
       return;
     }
-    if (aim.level !== spot.aim.level || aim.target.x !== spot.aim.target.x || aim.target.z !== spot.aim.target.z) {
+    if (
+      aim.level !== spot.aim.level ||
+      aim.target.x !== spot.aim.target.x ||
+      aim.target.z !== spot.aim.target.z
+    ) {
       spot.aim = aim;
       spot.rate = FISH_RATE_DEFAULT; // 修复后视为新点位重新计数，成功率回到满值
       pool.settle(spot, "keep");
-      this.say(session, ctx, now, `钓鱼点环境已变化，修复为 ${aim.level} 星（成功率复位 ${spot.rate}%）`, false);
+      this.say(
+        session,
+        ctx,
+        now,
+        `钓鱼点环境已变化，修复为 ${aim.level} 星（成功率复位 ${spot.rate}%）`,
+        false,
+      );
     } else {
       spot.rate = decayRate(spot.rate);
       pool.settle(spot, "keep");
@@ -940,7 +1139,7 @@ export class FishingCap implements Capability {
         ctx,
         now,
         `钓鱼点连败 ${FISH_SPOT_STRIKES} 次（${cause}）而结构仍在，成功率降至 ${spot.rate}%，换点`,
-        false
+        false,
       );
     }
     setPhase(session, FISH_RECHECK_TICKS, "PICK", now);
@@ -957,7 +1156,10 @@ export class FishingCap implements Capability {
     ctx.earlyReason = null;
     ctx.hookKey = null; // 找不到鱼钩：归属信息作废
     if (++ctx.lostStreak < FISH_SPOT_STRIKES) {
-      this.dbg(session, `查无鱼钩，同点续抛（连续 ${ctx.lostStreak}/${FISH_SPOT_STRIKES} 次，不算点位失败）`);
+      this.dbg(
+        session,
+        `查无鱼钩，同点续抛（连续 ${ctx.lostStreak}/${FISH_SPOT_STRIKES} 次，不算点位失败）`,
+      );
       setPhase(session, 1, "CAST", now);
       return;
     }
@@ -978,7 +1180,9 @@ export class FishingCap implements Capability {
    */
   private sessionAlive(owner: string): boolean {
     const botId = ownerBotId(owner);
-    return botId !== undefined && this.runtime.session(botId)?.sessionId === owner;
+    return (
+      botId !== undefined && this.runtime.session(botId)?.sessionId === owner
+    );
   }
 
   /** 归属键此刻是否真的持有本区点位：必须是当前会话，且其所在区解析到同一个存活区 */
@@ -1009,32 +1213,44 @@ export class FishingCap implements Capability {
    * FISH_NOTIFY_COOLDOWN_TICKS 节流）；false 用于咬钩/渔获/失败原因（半径
    * NOTIFY_RADIUS，即时）。dbg 日志不受节流，始终全量输出。
    */
-  private say(session: Session, ctx: FishCtx, now: number, detail: string, throttled: boolean): void {
+  private say(
+    session: Session,
+    ctx: FishCtx,
+    now: number,
+    detail: string,
+    throttled: boolean,
+  ): void {
     this.dbg(session, detail);
     if (throttled && now < ctx.notifyAt) return;
     if (throttled) ctx.notifyAt = now + FISH_NOTIFY_COOLDOWN_TICKS;
     const record = this.runtime.record(session.botId);
-    // 播报按当前维度查找附近玩家；record.dimensionId 可能是旧维度快照，跨维传送会报出错误的维度
+    // 播报按当前维度查找附近玩家；record.position.dimensionId 可能是旧维度快照，跨维传送会报出错误的维度
     const self = mover.snapshotOf(session.botId);
     if (!record || !self) return;
     this.ops.notifyNearby(
       self.dimensionId,
       self.location,
       throttled ? SPOT_NOTIFY_RADIUS : NOTIFY_RADIUS,
-      `[模拟玩家][钓鱼] ${record.name} ${detail}`
+      `[模拟玩家][钓鱼] ${record.name} ${detail}`,
     );
   }
 
   /** 步进日志 */
   private dbg(session: Session, detail: string): void {
-    console.warn(`[mockplayer3] 钓鱼 ${this.runtime.record(session.botId)?.name ?? session.botId} ${detail}`);
+    console.warn(
+      `[mockplayer3] 钓鱼 ${this.runtime.record(session.botId)?.name ?? session.botId} ${detail}`,
+    );
   }
 
   /** 记录渔获事件（在构造函数期订阅）：主手槽位是抛收竿操作，置空也不属于渔获 */
   private collectLoot(
     botId: number,
     slot: number,
-    item?: { typeId: string; amount: number; enchantments: { id: string; level: number }[] }
+    item?: {
+      typeId: string;
+      amount: number;
+      enchantments: { id: string; level: number }[];
+    },
   ): void {
     if (slot === MAINHAND_SLOT || !item) return;
     const cap = this.runtime.session(botId)?.capability;
@@ -1052,8 +1268,16 @@ export class FishingCap implements Capability {
  * 建区时的覆盖范围与实际扫描范围一致，合并与就近判定按实际值计算 */
 function scanRect(at: Vec3): RegionRect {
   return {
-    min: { x: at.x - FISH_SCAN_RADIUS, y: at.y - FISH_SCAN_Y_RADIUS, z: at.z - FISH_SCAN_RADIUS },
-    max: { x: at.x + FISH_SCAN_RADIUS, y: at.y + FISH_SCAN_Y_RADIUS, z: at.z + FISH_SCAN_RADIUS },
+    min: {
+      x: at.x - FISH_SCAN_RADIUS,
+      y: at.y - FISH_SCAN_Y_RADIUS,
+      z: at.z - FISH_SCAN_RADIUS,
+    },
+    max: {
+      x: at.x + FISH_SCAN_RADIUS,
+      y: at.y + FISH_SCAN_Y_RADIUS,
+      z: at.z + FISH_SCAN_RADIUS,
+    },
   };
 }
 
@@ -1083,7 +1307,10 @@ function FishCtxSeed(): FishCtx {
 }
 
 /** 发起异步原子（F-18）：立即挂上 token，Promise 结果只写回槽位；异常转成 "error"，不向上抛出 */
-function fireAtom<R>(atom: AtomSlot<R>, issue: (token: CancelToken) => Promise<R>): void {
+function fireAtom<R>(
+  atom: AtomSlot<R>,
+  issue: (token: CancelToken) => Promise<R>,
+): void {
   const token = new CancelToken();
   atom.token = token;
   atom.inFlight = true;
@@ -1116,7 +1343,12 @@ function lootReport(loot: Record<string, number>): string {
     .join("、");
 }
 
-function setPhase(session: Session, wakeDelay: number, name: FishPhase, now: number): void {
+function setPhase(
+  session: Session,
+  wakeDelay: number,
+  name: FishPhase,
+  now: number,
+): void {
   const cap = session.capability;
   if (cap) cap.phase = { name, nextWakeAt: now + wakeDelay };
 }

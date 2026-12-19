@@ -16,7 +16,7 @@
 //   · `@mc-toolchain/mod-common` → runSafeDetached 换成可控桩，既能断言「回调被推迟
 //     而不是同步执行」，也能手动 flush 后验证处理器入参
 //   · `Composition` → 整个替掉：CmdKit 只在处理器内部用 services，而它的真实依赖链
-//     会拉进整个 engine 层（Placer、Rig、TickingAreas …），那些模块在加载期就读取
+//     会拉进整个 engine 层（Placer、EntityOps …），那些模块在加载期就读取
 //     `Direction.Up` 之类的枚举作计算键，自动桩无法充当对象键。
 // 被桩掉的正是待验证的边界（推迟机制与外部服务），不掩盖被测逻辑。
 
@@ -42,7 +42,8 @@ class FakePlayer {
  * 用于 CmdKit 间接拉进来的引擎依赖，本用例只需它们能加载。
  */
 const autoStub: any = new Proxy(function () {} as any, {
-  get: (_t, prop) => (prop === "then" || prop === Symbol.toPrimitive ? undefined : autoStub),
+  get: (_t, prop) =>
+    prop === "then" || prop === Symbol.toPrimitive ? undefined : autoStub,
   apply: () => autoStub,
   construct: () => autoStub,
   has: () => true,
@@ -57,7 +58,13 @@ const autoStub: any = new Proxy(function () {} as any, {
 const serverStub: any = new Proxy(
   {
     Player: FakePlayer,
-    CommandPermissionLevel: { Any: 0, GameDirectors: 1, Admin: 2, Host: 3, Owner: 4 },
+    CommandPermissionLevel: {
+      Any: 0,
+      GameDirectors: 1,
+      Admin: 2,
+      Host: 3,
+      Owner: 4,
+    },
     CustomCommandParamType: {
       Boolean: 0,
       Integer: 1,
@@ -73,17 +80,27 @@ const serverStub: any = new Proxy(
   },
   {
     get: (target, prop) =>
-      prop in target ? (target as Record<string | symbol, unknown>)[prop] : prop === "then" ? undefined : autoStub,
-  }
+      prop in target
+        ? (target as Record<string | symbol, unknown>)[prop]
+        : prop === "then"
+          ? undefined
+          : autoStub,
+  },
 );
 
 /** 记录 trySendMessage 回发的文本，供断言玩家反馈 */
 const sentMessages: string[] = [];
 
 /** runSafeDetached 桩：登记调用，不立即执行；由用例手动 flush */
-const deferredCalls: Array<{ fn: () => void; onError?: (error: unknown) => void }> = [];
+const deferredCalls: Array<{
+  fn: () => void;
+  onError?: (error: unknown) => void;
+}> = [];
 const modCommonStub = {
-  runSafeDetached: (fn: () => void, onError?: (error: unknown) => void): void => {
+  runSafeDetached: (
+    fn: () => void,
+    onError?: (error: unknown) => void,
+  ): void => {
     deferredCalls.push({ fn, onError });
   },
   trySendMessage: (_player: unknown, text: string): void => {
@@ -120,12 +137,15 @@ const AUTO_STUBBED: readonly string[] = [
 ];
 
 /** 装 Module._load 钩子 */
-const load = (Module as unknown as { _load: (request: string, parent: unknown, isMain: boolean) => unknown })
-  ._load;
+const load = (
+  Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  }
+)._load;
 (Module as unknown as { _load: unknown })._load = function (
   request: string,
   parent: { filename?: string } | undefined,
-  isMain: boolean
+  isMain: boolean,
 ): unknown {
   if (request === "@minecraft/server") return serverStub;
   if (request === "@mc-toolchain/mod-common") return modCommonStub;
@@ -133,7 +153,11 @@ const load = (Module as unknown as { _load: (request: string, parent: unknown, i
   // 相对导入：解析后判定是否为 Composition（CmdKit 的唯一 services 入口）
   if (request.startsWith(".") && parent?.filename) {
     const resolved = path.resolve(path.dirname(parent.filename), request);
-    if (resolved.endsWith("/Composition.js") || resolved.endsWith("/Composition")) return compositionStub;
+    if (
+      resolved.endsWith("/Composition.js") ||
+      resolved.endsWith("/Composition")
+    )
+      return compositionStub;
   }
   return load.call(Module, request, parent, isMain);
 };
@@ -146,8 +170,15 @@ import type { CommandSpec } from "../scripts/interface/CmdKit";
 
 /** 捕获注册进 registry 的命令与枚举 */
 interface Registration {
-  config: { name: string; mandatoryParameters?: Array<{ name: string }>; optionalParameters?: Array<{ name: string }> };
-  callback: (origin: unknown, ...args: unknown[]) => { status: number; message?: string };
+  config: {
+    name: string;
+    mandatoryParameters?: Array<{ name: string }>;
+    optionalParameters?: Array<{ name: string }>;
+  };
+  callback: (
+    origin: unknown,
+    ...args: unknown[]
+  ) => { status: number; message?: string };
 }
 
 function makeRegistry(): {
@@ -158,7 +189,10 @@ function makeRegistry(): {
   const registrations: Registration[] = [];
   const enums: Array<{ name: string; values: string[] }> = [];
   const registry = {
-    registerCommand: (config: Registration["config"], callback: Registration["callback"]): void => {
+    registerCommand: (
+      config: Registration["config"],
+      callback: Registration["callback"],
+    ): void => {
       registrations.push({ config, callback });
     },
     registerEnum: (name: string, values: string[]): void => {
@@ -189,7 +223,8 @@ function probeSpec(overrides: Partial<CommandSpec> = {}): {
   spec: CommandSpec;
   calls: Array<{ playerName: string; args: Record<string, unknown> }>;
 } {
-  const calls: Array<{ playerName: string; args: Record<string, unknown> }> = [];
+  const calls: Array<{ playerName: string; args: Record<string, unknown> }> =
+    [];
   const spec: CommandSpec = {
     name: "mp:probe",
     description: "探针",
@@ -234,7 +269,14 @@ test("枚举先于命令注册：registerEnum 在 registerCommand 之前被调�
     },
   };
   const { spec } = probeSpec({
-    args: [{ name: "mode", type: Param.String, enum: ["跟随", "闲逛"], optional: true }],
+    args: [
+      {
+        name: "mode",
+        type: Param.String,
+        enum: ["跟随", "闲逛"],
+        optional: true,
+      },
+    ],
   });
 
   registerCommands(registry as never, [spec]);
@@ -266,7 +308,9 @@ test("推迟到安全上下文：注册回调返回时处理器尚未执行", ()
 
   registerCommands(registry as never, [spec]);
 
-  const result = registrations[0]!.callback(playerOrigin(new FakePlayer("测试员")));
+  const result = registrations[0]!.callback(
+    playerOrigin(new FakePlayer("测试员")),
+  );
 
   // R3 的核心断言：注册回调内绝不能同步跑完处理器，
   // 否则处理器会在只读上下文里执行，多数游戏 API 会抛错，
@@ -301,7 +345,11 @@ test("参数归一：引擎枚举名映射回目录参数名", () => {
   assert.equal(optionalName, "mode");
 
   // 引擎回传的键即目录参数名，处理器侧看到的形状不变
-  registrations[0]!.callback(playerOrigin(new FakePlayer("测试员")), "假人A", "跟随");
+  registrations[0]!.callback(
+    playerOrigin(new FakePlayer("测试员")),
+    "假人A",
+    "跟随",
+  );
   flushDeferred();
 
   assert.equal(calls.length, 1);

@@ -21,7 +21,7 @@ export const INSPECT_COMMANDS: CommandSpec[] = [
     ],
     execute(ctx, a) {
       const records = [...services.runtime.records.values()].filter((r) =>
-        canView(ctx.viewer, r, services.runtime.config)
+        canView(ctx.viewer, r, services.runtime.config),
       );
       let filtered = records;
       if (a.online === true) {
@@ -47,15 +47,19 @@ export const INSPECT_COMMANDS: CommandSpec[] = [
         const st = services.runtime.stateOf(r.botId);
         const online = st !== null && stateFlags(st).online;
         const dead = (st !== null && stateFlags(st).death) || r.deathMark;
-        const icon = dead ? `${color.error}💀` : online ? `${color.success}✔` : `${color.muted}❌`;
+        const icon = dead
+          ? `${color.error}💀`
+          : online
+            ? `${color.success}✔`
+            : `${color.muted}❌`;
         const txt = dead
           ? `${color.error}死亡`
           : online
             ? `${color.success}${modeSpec(r.workMode).label}`
             : `${color.muted}离线`;
         const live = online ? mover.locationOf(r.botId) : null;
-        const p = live ?? r.home.position;
-        const pos = `${color.playerName}${Math.floor(p.x)} ${Math.floor(p.y)} ${Math.floor(p.z)} ${color.darkGray}${r.dimensionId}${live ? "" : ` ${color.muted}(家点)`}`;
+        const p = live ?? r.position;
+        const pos = `${color.playerName}${Math.floor(p.x)} ${Math.floor(p.y)} ${Math.floor(p.z)} ${color.darkGray}${r.position.dimensionId}${live ? "" : ` ${color.muted}(家点)`}`;
         const owner = ctx.admin
           ? r.ownerKey
             ? `${color.accent}主人:${color.playerName}${r.ownerKey}`
@@ -64,7 +68,7 @@ export const INSPECT_COMMANDS: CommandSpec[] = [
             ? `${color.muted}[${color.warn}无主${color.muted}]`
             : "";
         lines.push(
-          `${icon} ${color.playerName}${r.name}${owner ? ` ${owner}` : ""}${color.muted} — ${txt}${color.muted} | ${pos}`
+          `${icon} ${color.playerName}${r.name}${owner ? ` ${owner}` : ""}${color.muted} — ${txt}${color.muted} | ${pos}`,
         );
       }
       ctx.say(lines.join("\n"));

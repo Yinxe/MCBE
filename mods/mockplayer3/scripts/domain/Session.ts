@@ -8,7 +8,13 @@ import type { LifecycleState } from "./State";
 import type { WorkMode } from "./Record";
 
 /** 脏字段枚举（增量保存标记） */
-export type DirtyField = "home" | "experience" | "effects" | "switches" | "inventory" | "equipment";
+export type DirtyField =
+  | "position"
+  | "experience"
+  | "effects"
+  | "switches"
+  | "inventory"
+  | "equipment";
 
 /** 能力相位（等待的唯一表达 = 阶段 + 下一次唤起时刻） */
 export interface CapabilityPhase {

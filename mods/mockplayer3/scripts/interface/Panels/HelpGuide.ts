@@ -110,10 +110,11 @@ const SECTIONS: string[][] = [
     `${color.info}/mp:respawn <假人> ${color.muted}- 切换自动重生`,
     `${color.info}/mp:setrespawn <假人> ${color.muted}- 设置重生点到你的位置`,
     `${color.info}/mp:trident <假人> ${color.muted}- 打开三叉戟投掷面板`,
+    `${color.info}/mp:chunkload <假人> ${color.muted}- 查看加载范围分布图（管理员）`,
+    `${color.info}/mp:position <假人> [坐标] [维度] ${color.muted}- 查看位置 / 搬运假人`,
     `${color.info}/mp:data <假人> ${color.muted}- 查看假人数据`,
     `${color.info}/mp:storage <假人> ${color.muted}- Storage 绑定调试（管理员）`,
     `${color.info}/mp:admin ${color.muted}- 打开管理员菜单（仅管理员）`,
-    `${color.info}/mp:chunkarea add|remove|list ${color.muted}- 常加载区域（管理员）`,
     `${color.info}/mp:cmdlist ${color.muted}- 显示命令目录（本帮助命令版）`,
   ],
   [
